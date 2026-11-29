@@ -4,6 +4,8 @@ Use only material IDs: `REQ-*` for acceptance-bearing requirements, `DEC-*` for 
 
 Record IDs must be unique within a Work Item. `VER-*` references must resolve to a declared `REQ-*`; a deferred requirement must reference an existing resolved/deferred `DEC-*` and a different existing follow-up Work Item. When `feature-ids` is non-empty, every ID must resolve to a matching Feature Doc before closure.
 
+New Work Items default to `WORK-YYYYMMDD-<12 lowercase hex digits>`. The CLI also accepts legacy `WORK-YYYYMMDD-NNN` IDs. Use the exact ID in the filename and follow-up references.
+
 `feature-ids` uses unique lowercase kebab-case IDs (`^[a-z0-9]+(?:-[a-z0-9]+)*$`), separated by commas in metadata and in the closeout evidence field.
 
 At closeout, the canonical Feature Docs validator checks each associated document. Git repositories require `validate-contract --mode fresh`; non-Git repositories use `--mode structural` only.

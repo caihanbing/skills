@@ -10,6 +10,7 @@ import html
 import importlib.util
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-WORK_ID_RE = re.compile(r"^WORK-(\d{8})-(\d{3})$")
+WORK_ID_RE = re.compile(r"^WORK-(\d{8})-(?:[0-9a-f]{12}|\d{3})$")
+WORK_ID_FORMATS = "WORK-YYYYMMDD-<12 lowercase hex digits> or legacy WORK-YYYYMMDD-NNN"
 FEATURE_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 METADATA_RE = re.compile(
     r"^<!--\s*(work-id|work-title|work-type|work-status|risk-level|feature-ids|created|updated|code-basis|verification-basis):\s*(.*?)\s*-->\r?$",
@@ -250,18 +252,6 @@ def discover_work_items(repo: Path) -> list[WorkItem]:
     return [read_work_item(path) for path in sorted(directory.glob("WORK-*.md"))]
 
 
-def next_work_id(repo: Path) -> str:
-    today = dt.date.today().strftime("%Y%m%d")
-    highest = 0
-    for item in discover_work_items(repo):
-        match = WORK_ID_RE.fullmatch(item.work_id)
-        if match and match.group(1) == today:
-            highest = max(highest, int(match.group(2)))
-    if highest >= 999:
-        raise DevWorkError("daily work ID sequence exhausted")
-    return f"WORK-{today}-{highest + 1:03d}"
-
-
 def render_index(items: list[WorkItem], existing: str | None) -> str:
     lines = [INDEX_START, "| Work Item | 标题 | 类型 | 风险 | 状态 | Feature | 更新日期 |", "| --- | --- | --- | --- | --- | --- | --- |"]
     for item in sorted(items, key=lambda value: value.work_id):
@@ -339,13 +329,14 @@ def init_work_item(
     feature_ids: tuple[str, ...],
 ) -> Path:
     root = ensure_repo(repo)
-    actual_id = work_id or next_work_id(root)
-    if not WORK_ID_RE.fullmatch(actual_id):
-        raise DevWorkError("work ID must use WORK-YYYYMMDD-NNN")
-    try:
-        dt.datetime.strptime(actual_id[5:13], "%Y%m%d")
-    except ValueError as exc:
-        raise DevWorkError("work ID contains invalid date") from exc
+    if work_id:
+        match = WORK_ID_RE.fullmatch(work_id)
+        if not match:
+            raise DevWorkError(f"work ID must use {WORK_ID_FORMATS}")
+        try:
+            dt.datetime.strptime(match.group(1), "%Y%m%d")
+        except ValueError as exc:
+            raise DevWorkError("work ID contains invalid date") from exc
     if work_type not in WORK_TYPES:
         raise DevWorkError(f"unsupported work type: {work_type}")
     if risk not in RISK_LEVELS:
@@ -359,30 +350,39 @@ def init_work_item(
         raise DevWorkError("title cannot be empty")
     if any(value in title for value in ("\n", "\r", "-->", "|")):
         raise DevWorkError("title cannot contain newlines, '|', or '-->'")
-    target = work_directory(root) / f"{actual_id}.md"
-    if target.exists():
-        raise DevWorkError(f"refusing to overwrite existing work item: {target}")
     source = template_path().read_text(encoding="utf-8")
-    today = dt.date.today().isoformat()
+    today = dt.date.today()
     basis = verification_basis(root)
     if basis == "no-git; worktree-digest=unknown":
         basis = "no-git; working-tree=unknown"
     replacements = {
         "{{WORK_TITLE}}": title,
-        "{{WORK_ID}}": actual_id,
+        "{{WORK_ID}}": "",
         "{{WORK_TYPE}}": work_type,
         "{{RISK_LEVEL}}": risk,
         "{{FEATURE_IDS}}": ", ".join(normalized_features),
-        "{{TODAY}}": today,
+        "{{TODAY}}": today.isoformat(),
         "{{CODE_BASIS}}": basis,
     }
-    rendered = source
-    for placeholder, value in replacements.items():
-        rendered = rendered.replace(placeholder, value)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("x", encoding="utf-8") as output:
-        output.write(rendered)
+    directory = work_directory(root)
+    directory.mkdir(parents=True, exist_ok=True)
+    while True:
+        actual_id = work_id or f"WORK-{today:%Y%m%d}-{secrets.token_hex(6)}"
+        target = directory / f"{actual_id}.md"
+        replacements["{{WORK_ID}}"] = actual_id
+        rendered = source
+        for placeholder, value in replacements.items():
+            rendered = rendered.replace(placeholder, value)
+        try:
+            output = target.open("x", encoding="utf-8")
+        except FileExistsError as exc:
+            if work_id:
+                raise DevWorkError(f"refusing to overwrite existing work item: {target}") from exc
+        else:
+            break
     try:
+        with output:
+            output.write(rendered)
         sync_index(root)
     except Exception:
         target.unlink(missing_ok=True)
@@ -459,11 +459,12 @@ def structural_errors(item: WorkItem) -> list[str]:
                 errors.append(f"duplicate field: {field}")
     if not item.metadata.get("work-title", "").strip():
         errors.append("work-title cannot be empty")
-    if item.work_id and not WORK_ID_RE.fullmatch(item.work_id):
-        errors.append("work-id must use WORK-YYYYMMDD-NNN")
-    if WORK_ID_RE.fullmatch(item.work_id):
+    work_id_match = WORK_ID_RE.fullmatch(item.work_id)
+    if item.work_id and not work_id_match:
+        errors.append(f"work-id must use {WORK_ID_FORMATS}")
+    if work_id_match:
         try:
-            dt.datetime.strptime(item.work_id[5:13], "%Y%m%d")
+            dt.datetime.strptime(work_id_match.group(1), "%Y%m%d")
         except ValueError:
             errors.append("work-id contains invalid date")
     if item.work_id and item.path.name != f"{item.work_id}.md":
@@ -669,7 +670,7 @@ def gate_errors(
             if status == "DEFERRED":
                 basis = field_value(body, "延期依据")
                 follow_up = field_value(body, "后续工作")
-                if not re.fullmatch(r"DEC-\d+", basis) or not re.fullmatch(r"WORK-\d{8}-\d{3}", follow_up):
+                if not re.fullmatch(r"DEC-\d+", basis) or not WORK_ID_RE.fullmatch(follow_up):
                     errors.append(f"deferred requirement {req_id} needs DEC approval and follow-up WORK")
                 else:
                     decision_ids = {
@@ -765,7 +766,7 @@ def gate_errors(
 
 def find_work_item(repo: Path, work_id: str) -> WorkItem:
     if not WORK_ID_RE.fullmatch(work_id):
-        raise DevWorkError("work ID must use WORK-YYYYMMDD-NNN")
+        raise DevWorkError(f"work ID must use {WORK_ID_FORMATS}")
     path = work_directory(repo) / f"{work_id}.md"
     if path.exists():
         return read_work_item(path)

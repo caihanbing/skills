@@ -12,7 +12,7 @@ Maintain one evidence-backed technical document per stable feature. Treat the do
 Infer the requested operation from the prompt:
 
 - **Read only**: restore and explain context without changing code or documentation.
-- **Development request**: restore the relevant context, then route substantive analysis, implementation, or bug fixing to `$manage-dev-work`; return here only for durable knowledge closeout.
+- **Development request**: confirm the user's expected behavior through the gate below, then route substantive analysis, implementation, or bug fixing to `$manage-dev-work` with the confirmed requirements. Return here for durable knowledge closeout.
 - **Archive or update**: document work already completed in the current session or worktree.
 - **Audit**: validate structure and compare documented claims with the repository; change files only when the user requested repairs.
 
@@ -21,6 +21,12 @@ Respect an explicit read-only or analysis-only boundary. Do not create or update
 For optional repository-backed diagrams during archive or update, read [diagram-routing.md](references/diagram-routing.md). Development requests delegate specialist work to `$manage-dev-work`; on return, resume directly in archive/update mode without re-entering development unless a new substantive issue requires it.
 
 ## Enforce the clarification gate
+
+For every new feature, behavior change, or bug fix, invoke `$grill-me` at intake. Reuse an explicit confirmation when transferring or resuming the same scope. `$grill-me` delegates to `grilling`. When the host has no Skill invocation tool, read and follow the `grill-me` entry and its delegated `grilling` instructions directly. Resolve missing skill instructions before proceeding with the request.
+
+- Restore context and investigate repository facts read-only. Use code, tests, and existing docs to establish current behavior, symptoms, reproducibility, and technical constraints. Ask the user to establish the desired behavior, scope, exceptions, and observable acceptance criteria, even when the current implementation suggests an answer.
+- Follow `grilling` rounds until the decisions are clear. When the request already specifies all material details, summarize them and ask for one explicit confirmation. Wait for confirmation before creating or updating a Work Item, writing code or tests, or archiving the requested changes.
+- Hand the confirmed requirements, acceptance criteria, and confirmation reference to `$manage-dev-work`. For transfer or resumption of the same scope, reuse that evidence. Reopen affected decisions when the user changes scope or new facts make the confirmed outcome ambiguous. Read-only work and archival of completed work use the applicable operation and the clarification rules below.
 
 Apply this hard gate during requirements analysis, feature development, incremental work, bug fixing, testing, document creation, and document updates.
 
@@ -100,11 +106,17 @@ Read [references/document-contract.md](references/document-contract.md) before c
 ### Update an existing feature document
 
 1. Preserve the feature ID and filename unless the user explicitly requests a migration.
-2. Rewrite the current-state sections so they describe the implementation after the completed work. Do not accumulate obsolete snapshots in the body.
+2. Update the affected current-state sections so they describe the completed implementation. Keep unrelated sections and their order intact. Do not accumulate obsolete snapshots in the body.
 3. Preserve still-relevant decisions and known constraints. Correct stale claims or label unresolved drift explicitly.
 4. Append only a concise, durable change-history entry: date, behavioral or architectural change, reason, compatibility impact, and verification evidence. Do not copy a commit diff or debugging transcript.
 5. Update the document metadata and the matching `docs/features/index.md` row together.
-6. Normalize an older document to the current contract when touching it, while preserving verified content and useful history.
+6. Make the minimum structural repairs needed for an older document to satisfy the current contract. Preserve verified content and useful history.
+
+### Merge concurrent edits
+
+Keep one document per stable feature. Merge the affected sections, still-valid decisions, and both branches' durable history entries. Recheck current-state claims against the merged implementation and refresh the verification evidence and metadata. If confirmed expectations disagree, bring both to the user through the clarification gate before recording the merged behavior.
+
+Merge Feature Docs before rebuilding `docs/features/index.md`. For an index conflict, consult both index versions (during a Git merge, `git show :2:docs/features/index.md` and `git show :3:docs/features/index.md`). Retain manual contributions from both branches outside the managed block and reconcile overlapping edits. Leave one correctly ordered pair of managed markers and clear conflict markers. Discard stale generated rows and run `sync-index --repo <repository-root>`. Run structural validation on the merged catalog, then stage the resolved index with the corresponding docs.
 
 ### Establish evidence and completion state
 

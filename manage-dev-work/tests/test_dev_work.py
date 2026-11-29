@@ -485,15 +485,18 @@ class DevWorkTests(unittest.TestCase):
             repo = Path(directory)
             path = DEV_WORK.init_work_item(repo, "WORK-20260906-001", "文档", "change", "low", ())
             self._complete_low_risk_item(path)
+            follow_up_id = "WORK-20260907-123456abcdef"
             text = path.read_text(encoding="utf-8").replace(
                 "- **状态**：VERIFIED\n- **延期依据**：不适用：未延期。\n- **后续工作**：不适用：未延期。",
-                "- **状态**：DEFERRED\n- **延期依据**：DEC-001\n- **后续工作**：WORK-20260907-001",
+                f"- **状态**：DEFERRED\n- **延期依据**：DEC-001\n- **后续工作**：{follow_up_id}",
                 1,
             )
             text = text.replace("### DEC-001 — 待决事项\n\n- **状态**：RESOLVED", "### DEC-001 — 待决事项\n\n- **状态**：RESOLVED", 1)
-            follow_up = repo / "docs" / "work-items" / "WORK-20260907-001.md"
-            follow_up.write_text("not a work item", encoding="utf-8")
+            follow_up = DEV_WORK.init_work_item(repo, follow_up_id, "后续工作", "change", "low", ())
             path.write_text(text, encoding="utf-8")
+            errors = DEV_WORK.gate_errors(DEV_WORK.read_work_item(path), "handoff-ready", repo)
+            self.assertFalse(any("follow-up WORK" in error or "follow-up work" in error for error in errors), errors)
+            follow_up.write_text("not a work item", encoding="utf-8")
             errors = DEV_WORK.gate_errors(DEV_WORK.read_work_item(path), "handoff-ready", repo)
             self.assertTrue(any("follow-up work" in error and "valid" in error for error in errors), errors)
 
@@ -741,6 +744,20 @@ class DevWorkTests(unittest.TestCase):
             self.assertEqual([], errors)
 
 class NewContractTests(unittest.TestCase):
+    def test_generated_work_id_retries_collision_without_overwriting(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("secrets.token_hex", side_effect=["123456abcdef", "123456abcdef", "fedcba654321"]):
+                first = DEV_WORK.init_work_item(directory, None, "first", "change", "low", ())
+                original = first.read_bytes()
+                second = DEV_WORK.init_work_item(directory, None, "second", "change", "low", ())
+            self.assertRegex(first.stem, r"^WORK-\d{8}-123456abcdef$")
+            self.assertRegex(second.stem, r"^WORK-\d{8}-fedcba654321$")
+            self.assertEqual(first.read_bytes(), original)
+            with self.assertRaisesRegex(DEV_WORK.DevWorkError, "refusing to overwrite"):
+                DEV_WORK.init_work_item(directory, first.stem, "duplicate", "change", "low", ())
+
     def test_empty_title_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(DEV_WORK.DevWorkError):

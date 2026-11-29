@@ -5,12 +5,12 @@
 <!-- feature-aliases: 研发流程管理, development work management -->
 <!-- feature-status: active -->
 <!-- feature-summary: 面向仓库本地研发工作的 Work Item 生命周期、质量门禁与 Feature Docs Closeout。 -->
-<!-- last-verified: 2026-11-15 -->
-<!-- code-basis: impl-v2 sha256:4e62b7660c1d9a0a997c92869e7fdbf67913e09db2cf16ca839ecf7fb45f00e9 -->
+<!-- last-verified: 2026-11-30 -->
+<!-- code-basis: impl-v2 sha256:7807231ea9d9f17648e5810a6d2a08015ed8eff5a8251e0bea0eed468a7cd567 -->
 
 ## 快速上下文
 
-`manage-dev-work` 将一次短生命周期研发工作建模为仓库本地 Markdown Work Item，并通过 CLI 对需求、决策、风险、实现、验证、审查、发布和用户回归进行阶段门禁。主要入口是 `manage-dev-work/SKILL.md` 与 `manage-dev-work/scripts/dev_work.py`；数据写入 `docs/work-items/WORK-YYYYMMDD-NNN.md`，并由 `docs/work-items/index.md` 提供目录。
+`manage-dev-work` 将一次短生命周期研发工作建模为仓库本地 Markdown Work Item，并通过 CLI 对需求、决策、风险、实现、验证、审查、发布和用户回归进行阶段门禁。主要入口是 `manage-dev-work/SKILL.md` 与 `manage-dev-work/scripts/dev_work.py`；新需求由 `grill-me` 协助确认。确认后将开发项写入 `docs/work-items/WORK-*.md`，并同步实时索引。
 
 当前实现是 repository-local 的主动 Skill，依赖 Python 标准库和 Git CLI，不连接运行时服务、数据库或外部工单系统。最重要的约束是 `handoff-ready` 不等于 `closed`：进入 `verifying` 时记录实现快照，交付和关闭时必须仍匹配；存在关联 Feature ID 时，关闭还要调用 `manage-feature-docs` 的 canonical `validate-contract`。
 
@@ -41,7 +41,7 @@
 
 ### 不变量
 
-- Work Item ID 使用 `WORK-YYYYMMDD-NNN`，Feature ID 使用小写 kebab-case；文件名必须分别与 ID 匹配。
+- 新 Work Item 默认使用日期和 12 位小写十六进制后缀，原三位流水号仍有效。Feature ID 使用小写 kebab-case，文件名必须与对应 ID 匹配。
 - 元数据块必须紧邻一级标题且字段唯一；必需二级标题、记录 ID 和固定结构不能缺失或重复。
 - 计划阶段每个影响维度恰好出现一次，值只能是 `affected` 或 `none`；被标记为 `affected` 的维度必须满足对应最低风险等级。
 - `VER-*` 只能引用已声明的 `REQ-*`；已验证需求必须有匹配的 `PASS` 验证记录；延期需求必须引用已解决/延期的决策和另一个真实 Work Item。
@@ -52,6 +52,7 @@
 
 - `manage-dev-work/references/specialist-routing.md` 将编码、UI 和复杂技术图任务分别按条件路由至 `ponytail`、`impeccable` 和 `archify`；专项产物按验证基线规则处理，收尾按归档模式回到 Feature Docs。
 
+- Skill 入口对每个新开发或修复请求执行 `grill-me`。收到明确确认后，将用户预期和验收标准写入范围与验收章节，将确认来源写入决策记录。原范围的确认可复用。
 - 研发人员或 Agent 以 `init` 创建 `intake` 状态的 Work Item；模板预置一个需求、决策、风险、计划、验证、审查、发布、用户回归和长期知识提炼记录。
 - `clarified` 要求不再存在 `BLOCKER` 决策；`planned` 还要求至少一个完整需求与验收标准、所有影响维度明确，以及开放决策/风险具有确认路径。
 - `implementing` 要求存在格式正确的具体计划，允许未完成事项；`verifying` 要求保留计划全部完成、实施证据完整，并写入实现验证快照。
@@ -63,7 +64,7 @@
 
 - `manage-dev-work/SKILL.md` — 定义生命周期、澄清门、风险门、Feature Docs Closeout 规则和公开 CLI；调用方按此恢复或推进 Work Item。
 - `manage-dev-work/scripts/dev_work.py` 的常量与 `WorkItem` — 定义状态、迁移、记录状态、风险等级、影响维度、元数据和回归字段。
-- `manage-dev-work/scripts/dev_work.py: init_work_item`、`next_work_id`、`discover_work_items` — 校验输入、从模板生成 Work Item、发现同日序号并初始化目录。
+- `manage-dev-work/scripts/dev_work.py: init_work_item`、`discover_work_items` — 校验输入、分配随机 ID、创建 Work Item 和初始化目录。
 - `manage-dev-work/scripts/dev_work.py: render_index`、`sync_index`、`work_index_errors` — 生成受标记包围的索引区块，校验目录与 Work Item 元数据是否一致。
 - `manage-dev-work/scripts/dev_work.py: read_work_item`、`mask_fenced_blocks`、`structural_errors` — 读取文档、屏蔽 fenced Markdown，并执行元数据、标题、日期、记录 ID、类型和状态结构校验。
 - `manage-dev-work/scripts/dev_work.py: gate_errors` — 按目标状态实施澄清、计划、实现、验证、交付和关闭门禁，并检查需求/验证/决策/风险之间的引用关系。
@@ -79,13 +80,13 @@
 
 - **签名**：`python3 manage-dev-work/scripts/dev_work.py init|status|validate|transition|close --repo <repo> ...`。
 - **输入**：`init` 接收 `--title`、`--type feature|bugfix|change`、`--risk low|medium|high`，可选 `--id` 和多个 `--features`；`status`/`validate`/`transition`/`close` 接收 Work Item ID，迁移命令还接收 `--to`，交付/关闭可接收 `--feature-validator`。
-- **输出**：`init` 输出新文档和索引路径；`status` 输出制表符分隔的 ID、状态、风险和标题；成功校验/迁移输出 `OK`；失败以 `ERROR` 写入 stderr 并返回非零退出码。
+- **输出**：`init` 输出新 Work Item 路径；`status` 输出制表符分隔的 ID、状态、风险和标题；成功校验/迁移输出 `OK`；失败以 `ERROR` 写入 stderr 并返回非零退出码。
 - **错误**：仓库、ID、类型、风险、文件存在性、迁移关系、结构或目标状态门禁不满足时拒绝操作；`init` 不覆盖既有 Work Item。
 - **消费者与兼容性**：研发人员、Agent、脚本和本地 CI 可直接调用；命令依赖固定的 Markdown 契约，不承诺 HTTP、RPC 或远程 API 兼容性。
 
 ### Work Item Markdown 契约
 
-- **签名**：文件名为 `docs/work-items/WORK-YYYYMMDD-NNN.md`，一级标题后紧跟元数据；模板字段包括 `work-id`、`work-title`、`work-type`、`work-status`、`risk-level`、`feature-ids`、`created`、`updated`、`code-basis`，以及模板生成的 `verification-basis: pending`。
+- **签名**：默认文件名为 `docs/work-items/WORK-YYYYMMDD-<12位小写十六进制>.md`，兼容 `WORK-YYYYMMDD-NNN.md`。一级标题后紧跟元数据；模板字段包括 `work-id`、`work-title`、`work-type`、`work-status`、`risk-level`、`feature-ids`、`created`、`updated`、`code-basis`，以及模板生成的 `verification-basis: pending`。
 - **输入**：固定二级章节保存工作概述、范围与验收、变更影响、决策、风险、实施计划、实施记录、验证、代码审查、发布与回滚、用户回归、长期知识提炼和 Bug Fix 闭环。
 - **输出**：CLI 根据这些字段返回状态、索引和门禁错误；关闭时读取长期知识提炼中的 Feature Docs 证据。
 - **错误**：`REQ-*`、`VER-*`、`DEC-*`、`RSK-*`、`REV-*` ID 必须在单个 Work Item 内唯一；验证引用、延期关系、状态值和固定字段不满足合约时阻断推进。
@@ -113,7 +114,7 @@
 
 ## 核心流程
 
-1. `init` 解析仓库，校验 Work Item ID、标题、类型、风险和 Feature IDs，从模板创建 `intake` 文档，并同步 `docs/work-items/index.md`。
+1. Skill 先取得用户对预期和验收标准的明确确认。之后 `init` 校验输入，按显式 ID 或随机 ID 独占创建 `intake` 文档，并同步实时索引。
 2. `intake → clarified` 只允许在结构有效且没有 `BLOCKER` 决策时迁移；`blocked` 只能恢复到 `clarified` 或取消，异常路径不会自动绕过澄清。
 3. `clarified → planned` 检查需求与验收标准、14 个影响维度、风险最低等级，以及开放决策/风险的确认路径。
 4. `planned → implementing` 检查实施计划至少有一项且格式合法，允许未勾选项；`implementing` 允许在补充实现或处理失败验证后继续。
@@ -136,7 +137,8 @@
 
 ## 并发与幂等
 
-- `init` 使用独占创建并拒绝既有目标文件；Work Item ID、Feature ID、记录 ID 和影响维度的唯一性检查提供基本的重复提交保护。
+- `init` 默认使用日期加随机后缀，避免独立分支竞争同日流水号。独占创建时遇到已有文件会重试随机 ID，显式 ID 重名时报错。
+- 合并时先处理 Work Item 文件。保留实时索引的手写说明，以合并后条目重建托管区块，再校验受影响的开发项。
 - 状态更新与索引重写通过临时文件加 `os.replace` 的单文件原子替换完成，已有文件 POSIX mode 保留，新原子文件使用 0600；但 Work Item 文件和索引是两个独立写入，没有跨文件事务或进程锁。
 - `implementation_snapshot.py` 按有效实现路径、类型、模式及内容计算指纹；排除 `docs/features/`、`docs/work-items/`、`docs/superpowers/`，因此维护管理文档不会使实现基线失效。
 - 没有消息投递、重试、分布式锁或幂等键；幂等边界是稳定文件/记录 ID、拒绝覆盖和验证快照相等。并行调用时索引重建与状态迁移仍可能竞争。
@@ -150,6 +152,7 @@
 
 ## 配置与依赖
 
+- 新需求确认由 `grill-me` 委托 `grilling` 执行。CLI 校验工作记录与状态，用户确认由 Skill 流程落实。
 - 运行时依赖 Python 3 标准库；源码使用 `str | Path` 类型语法，运行环境需支持该语法。Git 仓库的 fresh 验证依赖 Git CLI；非 Git 工作区可完成 structural 路径。
 - 默认目录约定为 `docs/work-items/`、`docs/features/` 和 `docs/superpowers/`；模板为 `manage-dev-work/assets/work-item-template.md`。
 - Feature closeout 默认查找仓库同级 `manage-feature-docs/scripts/feature_docs.py`；可通过 `transition`/`close` 的 `--feature-validator` 指定替代脚本，但替代脚本必须提供 `validate-contract` 命令。
@@ -166,8 +169,8 @@
 
 ### 已执行
 
-- 本轮 `manage-feature-docs` 72 项、`manage-dev-work` 70 项及跨 Skill 2 项测试通过；Feature Docs 在 Python 3.8 和 3.14 均通过。
-- 隔离 Git 仓库中的双 Skill CLI 完整关闭流程及独立 CRLF 状态链检查通过；Skill 格式校验通过。
+- 2026-11-30，HEAD `735845918671`，验证时工作区含本次未提交的改动。
+- Python 3.8 和 3.14 各通过 146 项测试，覆盖碰撞重试、新旧 ID、延期引用、双分支合并和索引重建。只读行为演练覆盖紧急修复、完整需求确认、既有确认复用与变更范围重访。
 
 ### 未执行
 
@@ -220,6 +223,14 @@
 - **后续动作**：只有出现服务化集成需求时，才在 Work Item 中补充基于仓库证据的发布/回归交接，并另行设计外部系统集成。
 
 ## 变更记录
+
+### 2026-11-30 — 前置需求确认并降低分支合并冲突
+
+- **状态**：已完成
+- **变化**：新增需求确认入口。开发项默认使用日期和随机后缀，分支合并后按条目重建实时表。
+- **原因**：让验收条件对应用户确认，并保留不同分支的档案与开发项。
+- **兼容性**：兼容旧流水号、显式 ID 和延期引用。
+- **验证**：双版本自动化测试和只读行为演练通过。
 
 ### 2026-11-15 — 修复权限与 Markdown 边界
 

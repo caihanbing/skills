@@ -9,16 +9,31 @@ Manage the short-lived delivery lifecycle of one development work item. Keep dur
 
 For code, UI, or technical visualization work, read [specialist-routing.md](references/specialist-routing.md) and invoke applicable available skills at the relevant stage. Preserve explicit user scope, read-only boundaries and all gates below.
 
+## Confirm a new development request
+
+For a new feature, behavior change, or bug fix, invoke `$grill-me` before creating or changing a Work Item or implementing the request. If the same scope already has explicit user confirmation, continue from that confirmation without invoking `$grill-me` again. `$grill-me` delegates to `grilling`. When the host has no Skill invocation tool, read and follow the `grill-me` entry and its delegated `grilling` instructions directly. Resolve missing skill instructions before proceeding with the request.
+
+1. Inspect the repository and any related Work Item read-only. Use code, tests, and documents to establish actual behavior and constraints. Ask the user to establish the expected behavior, scope, exceptions, and observable acceptance criteria.
+2. Follow `grilling` rounds for outstanding decisions. If the request already supplies all material details, summarize the outcome and criteria for explicit confirmation. Wait for confirmation before changing code, tests, or documentation. Treat urgency or a generic request to skip questions as insufficient confirmation.
+3. Reuse explicit confirmation for the same scope when routed by `$manage-feature-docs` or resuming a Work Item. If scope changes or new facts make the confirmed outcome ambiguous, run the gate for the affected decisions.
+
 ## Start or restore work
 
 1. Resolve the repository root and inspect `docs/work-items/index.md`.
-2. Restore a matching open Work Item when one exists; otherwise create one with `dev_work.py init`.
+2. Restore a matching open Work Item when one exists. For a confirmed new request, create one with `dev_work.py init` and let the CLI assign its ID. Keep existing IDs and paths.
 3. Associate existing stable Feature IDs when known. Do not create a Feature Doc merely because a Work Item exists.
 4. Read [workflow.md](references/workflow.md) before transitioning state or applying a gate.
 5. Read only the relevant reference for the active mode:
    - requirements, acceptance, impacts, decisions, and risks: [work-item-contract.md](references/work-item-contract.md);
    - verification and review: [verification-policy.md](references/verification-policy.md);
    - release or user regression: [release-handoff.md](references/release-handoff.md).
+6. Record confirmed expectations and observable criteria under `## 范围与验收`. Use the existing decision records to preserve the confirmation reference.
+
+## Merge concurrent edits
+
+Merge Work Item files first. Preserve both items and their evidence when branches worked on different requests. For edits to the same Work Item, reconcile the decisions and evidence and validate the result at its current workflow gate. Ask the user to resolve conflicting expectations.
+
+For an index conflict, consult both versions (during a Git merge, `git show :2:docs/work-items/index.md` and `git show :3:docs/work-items/index.md`). Retain manual contributions from both branches outside the managed block and reconcile overlapping edits. Leave one correctly ordered pair of managed markers and clear conflict markers. Discard stale generated rows, run `sync-index` against the merged files, and validate the affected Work Items before staging the resolved index.
 
 ## Gate rules
 
