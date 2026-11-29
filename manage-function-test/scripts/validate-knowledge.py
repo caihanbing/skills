@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only structural checks for a project docs/testing directory."""
+"""Validate docs/testing and optionally rebuild its generated catalog."""
 
 import argparse
 from collections import defaultdict, deque
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 from urllib.parse import unquote, urlsplit
 
 
@@ -27,7 +28,12 @@ COMPONENT_FIELDS = (
 ).split()
 SCRIPT_FIELDS = "路径 用途 执行命令 依赖环境 输入 输出 结果判定 超时与重试 副作用 环境 验证基线 状态 证据".split()
 ITEM_COLUMNS = ["条目", "状态", "环境", "验证基线与适用条件", "证据"]
-RUN_MARKER = "<!-- wft-run-report -->"
+LEGACY_RUN_MARKER = "<!-- wft-run-report -->"
+RUN_MARKER = "<!-- mft-run-report -->"
+CATALOG_START = "<!-- mft-catalog:start -->"
+CATALOG_END = "<!-- mft-catalog:end -->"
+CASE_MARKER = "<!-- mft-case -->"
+CASE_FIELDS = "case_id feature_id 目标 适用条件 角色 前置调用 输入 操作 断言与预期来源 清理 证据".split()
 RUN_SECTIONS = {"环境与范围", "用例与逐项断言", "资源台账与清理"}
 PLACEHOLDER_EVIDENCE = {
     "todo", "tbd", "n/a", "example", "placeholder", "待补", "待补充", "待确认",
@@ -75,6 +81,10 @@ class Validator:
         self.errors = []
         self.documents = {}
         self.pending_links = []
+        self.cases = {}
+        self.runs_by_path = {}
+        self.catalog_span = None
+        self.index_ends_in_example = False
 
     def error(self, where, message):
         self.errors.append(f"{where}: {message}")
@@ -159,7 +169,7 @@ class Validator:
             return ""
         return unquote(match[1].strip("<>")).partition("#")[0]
 
-    def index(self, catalog, title, header, folder, ids, status_column=None):
+    def index(self, catalog, title, header, folder, ids, status_column=None, optional=()):
         where = f"index.md / {title}"
         seen = set()
         expected = {entry[0]: key for key, entry in ids.items()}
@@ -178,12 +188,12 @@ class Validator:
                 status = self.state(row[status_column], where)
                 if status != ids[key][1]:
                     self.error(where, "index state disagrees with document state")
-        for missing in sorted(expected.keys() - seen):
+        for missing in sorted(expected.keys() - seen - set(optional)):
             self.error(where, f"missing index entry: {missing}")
 
-    def check_links_and_secrets(self, path, body, markdown=True):
+    def check_links_and_secrets(self, path, body, markdown=True, scan_secrets=True):
         relative = path.relative_to(self.root)
-        for match in SECRET.finditer(body):
+        for match in SECRET.finditer(body) if scan_secrets else ():
             line = body.count("\n", 0, match.start()) + 1
             self.error(f"{relative}:{line}", "possible literal credential")
         if not markdown:
@@ -291,15 +301,117 @@ class Validator:
                 self.error(relative, "unregistered script (missing scripts/README.md entry)")
             self.check_links_and_secrets(path, self.read(path), markdown=False)
 
+    def catalog_source(self, body):
+        visible = []
+        fence = ""
+        html_end = ""
+        for line in body.splitlines(keepends=True):
+            if not fence and not html_end:
+                tag = re.match(r"^ {0,3}<(pre|script|style|textarea)(?=[ \t>\n]|$)", line, re.I)
+                if tag:
+                    html_end = f"</{tag[1].lower()}>"
+            if html_end:
+                if html_end in line.lower():
+                    html_end = ""
+                visible.append(re.sub(r"[^\n]", " ", line))
+                continue
+            marker = re.match(r"^ {0,3}(`{3,}|~{3,})([^\n]*)", line)
+            if fence:
+                if marker and marker[1].startswith(fence) and not marker[2].strip():
+                    fence = ""
+            elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+                fence = marker[1]
+            else:
+                visible.append(line)
+                continue
+            visible.append(re.sub(r"[^\n]", " ", line))
+        self.index_ends_in_example = bool(fence or html_end)
+        scan = "".join(visible)
+        starts = list(re.finditer(rf"^{re.escape(CATALOG_START)}[ \t]*$", scan, re.M))
+        ends = list(re.finditer(rf"^{re.escape(CATALOG_END)}[ \t]*$", scan, re.M))
+        if starts or ends:
+            if len(starts) != 1 or len(ends) != 1 or starts[0].end() >= ends[0].start():
+                self.error("index.md", "invalid managed catalog markers")
+            else:
+                start, end = starts[0].start(), ends[0].end()
+                self.catalog_span = start, end
+                # Keep line offsets while skipping links from the derived catalog.
+                body = body[:start] + "\n" * body[start:end].count("\n") + body[end:]
+        conflicts = re.finditer(r"^(?:<{7}|>{7}|\|{7})[ \t]+", scan, re.M)
+        start, end = self.catalog_span or (0, 0)
+        if any(not start <= marker.start() < end for marker in conflicts):
+            self.error("index.md", "unresolved merge conflict outside the managed catalog")
+        return body
+
+    def sync_index(self):
+        path = self.root / "index.md"
+        lines = [CATALOG_START, "## 用例与运行记录", "", "### 用例", ""]
+        for case_id, rel in sorted(self.cases.items(), key=lambda entry: entry[1]):
+            lines.append(f"- [{case_id}]({rel})")
+        lines.extend(["", "### 运行记录", ""])
+        for rel, run_id in sorted(self.runs_by_path.items(), reverse=True):
+            lines.append(f"- [{run_id}]({rel})")
+        block = "\n".join([*lines, CATALOG_END])
+        original = self.documents[path]
+        before = path.read_bytes()
+        if before.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n") != original:
+            raise OSError("index changed during rebuild")
+        newline = b"\r\n" if b"\r\n" in before else b"\n"
+        encoded = block.encode("utf-8").replace(b"\n", newline)
+        if self.catalog_span:
+            start, end = self.catalog_span
+            source_lines = before.splitlines(keepends=True)
+            first = original.count("\n", 0, start)
+            last = original.count("\n", 0, end)
+            old_end = source_lines[last]
+            line_ending = old_end[len(old_end.rstrip(b"\r\n")):]
+            content = b"".join([*source_lines[:first], encoded, line_ending, *source_lines[last + 1:]])
+        else:
+            separator = newline if original.endswith("\n") else newline * 2
+            content = before + separator + encoded + newline
+        if content == before:
+            return
+        mode = path.stat().st_mode & 0o777
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+            temporary.chmod(mode)
+            if path.is_symlink() or path.read_bytes() != before:
+                raise OSError("index changed during rebuild")
+            temporary.replace(path)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+
+    def validate_case(self, path, body, features):
+        rel = path.relative_to(self.root).as_posix()
+        document = self.keyed_sections(body, rel)
+        fields = self.fields(document.get("用例", ""), CASE_FIELDS, rel)
+        case_id, feature_id = fields.get("case_id", ""), fields.get("feature_id", "")
+        if self.unique_id(case_id, self.cases, rel):
+            self.cases[case_id] = rel
+        if feature_id not in features:
+            self.error(rel, "unknown feature_id")
+        if rel != f"cases/{feature_id}/{case_id}.md":
+            self.error(rel, "case path disagrees with feature_id and case_id")
+
     def validate(self):
         for required in ("index.md", "environments.md"):
             if not (self.root / required).is_file():
                 self.error(required, "required file is missing")
         for path in sorted(self.root.rglob("*.md")):
             self.documents[path] = self.read(path)
+        index_path = self.root / "index.md"
+        index_body = self.catalog_source(self.documents.get(index_path, ""))
         for path, body in self.documents.items():
-            self.check_links_and_secrets(path, body)
-        catalog = self.keyed_sections(self.documents.get(self.root / "index.md", ""), "index.md")
+            if path == index_path:
+                self.check_links_and_secrets(path, body, markdown=False)
+                self.check_links_and_secrets(path, index_body, scan_secrets=False)
+            else:
+                self.check_links_and_secrets(path, body)
+        catalog = self.keyed_sections(index_body, "index.md")
         if not re.search(r"\]\((?:\./)?environments\.md\)", catalog.get("环境", "")):
             self.error("index.md", "environment catalog must link environments.md")
         environments = self.keyed_sections(
@@ -321,7 +433,7 @@ class Validator:
                 fid = fields.get("feature_id", "")
                 if self.unique_id(fid, features, rel):
                     features[fid] = (rel,)
-                    if path.name != f"{fid}-web.md":
+                    if path.name not in (f"{fid}.md", f"{fid}-web.md"):
                         self.error(rel, "feature filename disagrees with feature_id")
                 self.items(doc, rel, environments, items, required=True)
             elif path.parent == self.root / "components":
@@ -346,8 +458,16 @@ class Validator:
             elif path.parent == self.root / "reports":
                 reports[rel] = (rel,)
                 declared_runs = [plain(value) for key, value in FIELD.findall(body) if key == "run_id"]
+                markers = set(body.splitlines())
+                if RUN_MARKER in markers and len(declared_runs) == 1:
+                    run = declared_runs[0]
+                    if path.stem == run and IDENTIFIER.fullmatch(run):
+                        self.runs_by_path[rel] = run
+                    else:
+                        self.error(rel, "report filename disagrees with run_id")
                 if not declared_runs and (
-                    RUN_MARKER in body.splitlines() or RUN_SECTIONS <= {heading for heading, _ in sections(body)}
+                    markers & {RUN_MARKER, LEGACY_RUN_MARKER}
+                    or RUN_SECTIONS <= {heading for heading, _ in sections(body)}
                 ):
                     self.error(rel, "run report is missing run_id")
                 for run in declared_runs:
@@ -355,6 +475,13 @@ class Validator:
                         runs.add(run)
                 if len(declared_runs) > 1:
                     self.error(rel, "report contains multiple run_id fields")
+
+        for path, body in self.documents.items():
+            marker = body.split("\n", 1)[0]
+            if marker == CASE_MARKER:
+                self.validate_case(path, body, features)
+            elif marker == RUN_MARKER and path.parent != self.root / "reports":
+                self.error(path.relative_to(self.root), "run report must be directly under reports/")
 
         where = "scripts/README.md"
         for name, body in self.keyed_sections(self.documents.get(self.root / where, ""), where).items():
@@ -374,7 +501,7 @@ class Validator:
         self.index(catalog, "功能", ["feature_id", "名称", "检索线索", "档案"], "features", features)
         self.index(catalog, "操作组件", ["组件", "用途", "状态", "文件"], "components", components, 2)
         self.index(catalog, "脚本", ["脚本", "用途", "状态"], "script contracts", scripts, 2)
-        self.index(catalog, "报告", ["日期", "报告"], "reports", reports)
+        self.index(catalog, "报告", ["日期", "报告"], "reports", reports, optional=self.runs_by_path)
         return len(features), len(components), len(scripts), len(reports)
 
 
@@ -383,7 +510,11 @@ def main():
     parser.add_argument("knowledge", type=Path, help="path to docs/testing")
     parser.add_argument("--mode", choices=("project", "package"), default="project",
                         help="validate the complete project (default) or an extracted knowledge package")
+    parser.add_argument("--sync-index", action="store_true",
+                        help="rebuild the generated case and run catalog after project validation")
     args = parser.parse_args()
+    if args.sync_index and args.mode != "project":
+        parser.error("--sync-index requires project mode")
     try:
         root = args.knowledge.resolve(strict=True)
         if not root.is_dir():
@@ -398,9 +529,18 @@ def main():
     if validator.errors:
         print("\n".join(validator.errors), file=sys.stderr)
         return 1
+    if args.sync_index:
+        if validator.index_ends_in_example and not validator.catalog_span:
+            print("index.md: close the fenced code block or raw HTML block before appending the catalog", file=sys.stderr)
+            return 1
+        try:
+            validator.sync_index()
+        except OSError:
+            print("Could not rebuild index.md. Check permissions and concurrent edits.", file=sys.stderr)
+            return 2
     mode = "Full project structural validation" if args.mode == "project" else "Package-internal structural validation only"
     features, components, scripts, reports = counts
-    print(f"{mode} passed: {features} features, {components} components, {scripts} scripts, {reports} reports.")
+    print(f"{mode} passed: {features} features, {components} components, {scripts} scripts, {reports} reports, {len(validator.cases)} cases.")
     if args.mode == "package":
         print(f"Pending external project references: {len(validator.pending_links)}. Full project validation not performed.")
     return 0

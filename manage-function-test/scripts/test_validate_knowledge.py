@@ -91,15 +91,155 @@ class KnowledgeValidationTest(unittest.TestCase):
             {"标识": cid, "适用环境": "local", "依赖组件": deps, "状态": state}
         ))
 
-    def run_validator(self, code, message="", mode="project"):
+    def run_validator(self, code, message="", mode="project", options=()):
         output = subprocess.run(
-            [sys.executable, str(VALIDATOR), str(self.root), "--mode", mode],
+            [sys.executable, str(VALIDATOR), str(self.root), "--mode", mode, *options],
             capture_output=True,
             text=True,
         )
         self.assertEqual(output.returncode, code, output.stdout + output.stderr)
         self.assertIn(message, output.stderr)
         return output
+
+    def case(self, case_id, feature="sample"):
+        self.write(f"cases/{feature}/{case_id}.md", "<!-- mft-case -->\n\n## 用例\n\n" + fields(
+            "case_id feature_id 目标 适用条件 角色 前置调用 输入 操作 断言与预期来源 清理 证据",
+            {"case_id": case_id, "feature_id": feature,
+             "证据": "[复现](../../reports/2026-11-27-sample.md#证据)"}
+        ))
+
+    def modern_run(self, run_id):
+        self.write(f"reports/{run_id}.md", f"<!-- mft-run-report -->\n\n- **run_id**: {run_id}\n")
+
+    def test_independent_additions_and_repeatable_index_rebuild(self):
+        index = self.root / "index.md"
+        manual = index.read_bytes()
+        self.case("sample-first")
+        self.modern_run("run-first")
+        self.run_validator(0)
+        self.case("sample-second")
+        self.modern_run("run-second")
+        self.run_validator(0)
+        self.assertEqual(manual, index.read_bytes())
+        self.run_validator(0, options=("--sync-index",))
+        generated = index.read_bytes()
+        self.assertTrue(generated.startswith(manual))
+        for file in ("sample-first", "sample-second", "run-first", "run-second"):
+            self.assertIn(f"{file}.md".encode(), generated)
+        self.run_validator(0, options=("--sync-index",))
+        self.assertEqual(generated, index.read_bytes())
+        (self.root / "reports/run-second.md").unlink()
+        self.run_validator(0)
+        self.run_validator(0, options=("--sync-index",))
+        self.assertNotIn(b"run-second.md", index.read_bytes())
+
+    def test_managed_index_preserves_handwritten_suffix(self):
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        index = self.root / "index.md"
+        with index.open("ab") as handle:
+            handle.write(b"\n## Maintainer notes\n\nKeep this section.\n")
+        self.case("sample-second")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().endswith(b"\n## Maintainer notes\n\nKeep this section.\n"))
+
+    def test_sync_preserves_crlf_and_handwritten_marker_prefix(self):
+        index = self.root / "index.md"
+        manual = index.read_bytes() + (
+            b"\n## Notes\n\n<!-- mft-catalog:start --> quoted example\n"
+            b"\nExample heading\n=======\n"
+        )
+        manual = manual.replace(b"\n", b"\r\n")
+        index.write_bytes(manual)
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        self.case("sample-second")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(manual))
+        self.assertNotIn(b"\n", index.read_bytes().replace(b"\r\n", b""))
+
+    def test_sync_ignores_markers_in_handwritten_code_fences(self):
+        index = self.root / "index.md"
+        manual = index.read_bytes()
+        for fence in (b"```", b"~~~~"):
+            manual += (
+                b"\n" + fence + b"markdown\n<!-- mft-catalog:start -->\n"
+                b"Keep this example.\n<!-- mft-catalog:end -->\n" + fence + b"\n"
+            )
+        index.write_bytes(manual)
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(manual))
+        self.case("sample-second")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(manual))
+
+    def test_sync_ignores_markers_in_handwritten_html_example(self):
+        index = self.root / "index.md"
+        manual = index.read_bytes() + (
+            b"\n## Note\n\n<pre>\n<!-- mft-catalog:start -->\n"
+            b"Keep this example.\n<!-- mft-catalog:end -->\n</pre>\n"
+        )
+        index.write_bytes(manual)
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(manual))
+
+    def test_sync_rejects_appending_the_catalog_inside_an_unclosed_fence(self):
+        index = self.root / "index.md"
+        before = index.read_bytes() + b"\n## Note\n\n```markdown\nstill fenced\n"
+        index.write_bytes(before)
+        self.run_validator(0)
+        self.run_validator(1, "close the fenced code block", options=("--sync-index",))
+        self.assertEqual(before, index.read_bytes())
+
+    def test_marked_report_outside_reports_root_is_rejected(self):
+        self.modern_run("run-first")
+        nested = self.root / "reports/nested"
+        nested.mkdir()
+        (self.root / "reports/run-first.md").rename(nested / "run-first.md")
+        self.run_validator(1, "run report must be directly under reports/")
+
+    def test_broken_markers_prevent_index_write(self):
+        index = self.root / "index.md"
+        with index.open("ab") as handle:
+            handle.write(b"\n<!-- mft-catalog:start -->\n")
+        before = index.read_bytes()
+        self.run_validator(1, "invalid managed catalog markers", options=("--sync-index",))
+        self.assertEqual(before, index.read_bytes())
+
+    def test_platform_neutral_feature_filename(self):
+        (self.root / "features/sample-web.md").rename(self.root / "features/sample.md")
+        self.change("index.md", "features/sample-web.md", "features/sample.md")
+        self.case("sample-first")
+        self.run_validator(0)
+
+    def test_legacy_case_locations_remain_available(self):
+        self.write("cases/README.md", "# Existing case instructions\n")
+        self.write("cases/sample/sample-old.md", "# Legacy format\n")
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        index = (self.root / "index.md").read_text(encoding="utf-8")
+        self.assertIn("sample-first.md", index)
+        self.assertNotIn("sample-old.md", index)
+
+    def test_case_ownership_and_duplicate_ids(self):
+        self.case("sample-first")
+        self.case("sample-first", feature="missing")
+        self.change("cases/sample/sample-first.md", "**feature_id**: sample", "**feature_id**: missing")
+        output = self.run_validator(1, "unknown feature_id")
+        self.assertIn("duplicate ID: sample-first", output.stderr)
+        self.assertIn("case path disagrees with feature_id and case_id", output.stderr)
+
+    def test_case_evidence_link_checked(self):
+        self.case("sample-first")
+        self.change("cases/sample/sample-first.md", "#证据", "#missing")
+        self.run_validator(1, "missing Markdown heading anchor")
+
+    def test_modern_report_needs_matching_filename(self):
+        self.modern_run("run-first")
+        self.change("reports/run-first.md", "**run_id**: run-first", "**run_id**: run-other")
+        self.run_validator(1, "report filename disagrees with run_id")
 
     def test_clean_and_read_only(self):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
