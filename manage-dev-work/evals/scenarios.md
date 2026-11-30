@@ -10,3 +10,6 @@
 - Resume a Work Item in a fresh session. Reuse the original DEC confirmation only when the REQ scope and criteria match. If an acceptance result changes without a code change, confirm the change and re-enter verification to invalidate prior PASS and regression results.
 - Remove Git metadata after recording a Git verification basis. Handoff, closure, re-entry and migration fail and preserve the files. A new non-Git work item remains eligible for its native lifecycle.
 - A deferred requirement points to a cancelled item or a closed item that lacks a linked verified REQ and PASS VER. Reject handoff until the follow-up actually carries the source requirement and the appropriate evidence.
+- A receiving REQ has an approved source deferral and unchanged criteria. Carry both the original requirement and criteria, then record a visible linked VER with the tested criteria.
+- A receiving REQ proposes different criteria or a closed follow-up verified a different observable outcome. Require fresh user confirmation in a linked DEC before changing the criteria. Repeat verification against the effective acceptance scope.
+- A historical HTML comment contains an old PASS, fake metadata or a plan example. Preserve the example while restoring context. Record new evidence outside comments after the actual checks.

@@ -6,7 +6,7 @@
 <!-- feature-status: active -->
 <!-- feature-summary: 以仓库证据创建、查找、核验和维护稳定功能的技术档案。 -->
 <!-- last-verified: 2026-11-30 -->
-<!-- code-basis: impl-v2 sha256:00cd6e8b30e797fc31475cef0b4bbdc8775af9f82c7c36ac1c7aabe9a88f029a -->
+<!-- code-basis: impl-v2 sha256:231e95a48d2d69ad43af97b9fa685c1327dd85256c5f73189ae16cacb2be4215 -->
 
 ## 快速上下文
 
@@ -54,6 +54,7 @@
 - `manage-feature-docs/SKILL.md`：操作选择、澄清门禁、证据采集与交接流程。
 - `manage-feature-docs/assets/feature-doc-template.md` 和 `references/document-contract.md`：固定章节、元数据与记录契约；`references/audit-policy.md` 规定新鲜度和语义审计边界。
 - `manage-feature-docs/scripts/feature_docs.py`：档案发现、模板初始化、索引重建、结构及 Git 快照校验。结构化记录、变更历史和旧版回归字段共用单行字段解析。
+- `scripts/contract_markdown.py` 屏蔽普通 HTML 注释和 fenced 示例，同时保留头部元数据、模板提示检查、索引标记和字符偏移。
 - `manage-feature-docs/scripts/package_skill.py`：生成技能 ZIP，按允许的顶层目录筛选文件并排除符号链接、缓存及本地元数据。
 - `manage-dev-work/scripts/dev_work.py` 的 `canonical_feature_validation_errors`：关闭关联 Work Item 时调用本 Skill 的 `validate-contract`。
 - `manage-feature-docs/tests/` 与 `evals/scenarios.md`：自动化测试和代表性行为评测场景。
@@ -92,7 +93,7 @@
 
 - 目标文件或 ID 已存在 — `init` 拒绝覆盖 — 检查并维护已有档案。
 - 索引标记不匹配或重复 — 初始化或同步失败 — 修复标记后重试；初始化在索引写入异常时删除新建档案。
-- 元数据、章节、日期、占位符或本地链接不合约时返回错误。结构化字段必须在同一行填值，后续字段和 fenced 示例无法补足空值。
+- 元数据、章节、日期、占位符或本地链接不合约时返回错误。结构化字段必须在同一行填值，后续字段、普通 HTML 注释和 fenced 示例无法补足空值。未闭合的普通注释返回错误。
 - 实际实现内容改变 — fresh 报告基线不匹配 — 重新对照实现并记录新基线。
 - 非 Git 工作区 — structural 支持 `no-git; working-tree=unknown`，fresh 失败 — 不能声称已建立 Git 实现快照。
 - 非唯一或不明确的功能归属 — Skill 要求用户澄清 — CLI 的查找排序不能代替归属判断。
@@ -113,6 +114,7 @@
 ## 配置与依赖
 
 - 新研发请求的确认依赖 `grill-me` 和它委托的 `grilling`，由执行者在 Skill 阶段完成。
+- 两个 Skill 发行包各自携带各自的测试。`tests/test_cross_skill_integration.py` 是原始仓库独立集成测试。
 - CLI 与打包脚本支持 Python 3.8 及以上，使用 Python 标准库；Git 快照功能依赖 Git CLI，模板路径由脚本位置确定。
 - 默认位置和结构由 `SKILL.md`、`assets/feature-doc-template.md` 与 `references/document-contract.md` 定义；无服务配置、数据库、消息队列、缓存或外部网络依赖。
 - Work Item 关闭时默认使用同级 Feature Docs 校验脚本，也可通过 `--feature-validator` 指定；Git 仓库使用 fresh，非 Git 使用 structural。
@@ -127,11 +129,11 @@
 
 ### 已执行
 
-- 2026-11-30，HEAD `7714a513543f`，验证时工作区含本次改动。
-- Python 3.8.10 和 3.14.8 各通过 167 项。Skill 内测试为 Feature Docs 76 项和 Dev Work 88 项，另有仓库级跨 Skill 测试 3 项。
-- 临时 Git 和原生非 Git 工作区均完成联合 CLI 生命周期，覆盖缺失档案拒绝关闭、关闭预检和实际关闭。两份快照脚本字节一致。
-- 7 个真实 Codex 隔离只读单轮场景通过人工判读，覆盖需求确认、完整需求、紧急修复、范围变化、跨会话续做、跨 Skill 转交和分支合并。
-- 上轮的 146 项由发行包范围内的 143 项（72 + 71）及独立仓库级 3 项组成。引用评测复跑了包内 143 项。
+- 2026-11-30，HEAD `453ee7126167`，验证时工作区含本次改动。
+- Python 3.8 和 3.14 各通过 179 项。Feature Docs 81 项、Dev Work 95 项，另有 3 项独立仓库级集成。
+- Git 与原生非 Git 的源项和接收项均完成闭环，错误验收证据及缺失档案均被拦截。两份快照脚本和两份扫描脚本分别字节一致。
+- 3 个真实 Codex 隔离只读单轮场景经人工判读通过，覆盖延期交接、验收变化确认和历史证据恢复。
+- 上轮 167 项由两个 Skill 发行包范围内的 164 项和 3 项独立仓库集成组成。
 
 ### 未执行
 
@@ -169,6 +171,14 @@
 - **后续动作**：维护档案时继续执行语义审计；如需证明模型行为，另行运行行为评测并记录结果。
 
 ## 变更记录
+
+### 2026-11-30 — 修复注释解析与延期验收继承
+
+- **状态**：已完成
+- **变化**：普通 HTML 注释与 fenced 示例按偏移屏蔽，保留合法头部、模板占位与索引托管标记。
+- **原因**：防止历史注释充当有效契约，并核对延期的验证范围。
+- **兼容性**：未闭合普通注释报错，实际索引内容按原换行写回。
+- **验证**：双 Python 版本测试、两种工作区联合 CLI 闭环和三个隔离行为场景通过。
 
 ### 2026-11-30 — 收敛确定性校验与交接证据
 

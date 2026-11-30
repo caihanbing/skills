@@ -18,6 +18,9 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contract_markdown import MarkdownScanError, index_markers, line_ending, read_markdown, scan_markdown
+
 
 WORK_ID_RE = re.compile(r"^WORK-(\d{8})-(?:[0-9a-f]{12}|\d{3})$")
 WORK_ID_FORMATS = "WORK-YYYYMMDD-<12 lowercase hex digits> or legacy WORK-YYYYMMDD-NNN"
@@ -140,32 +143,13 @@ def parse_metadata(text: str) -> dict[str, str]:
 
 
 def read_work_item(path: Path) -> WorkItem:
-    with path.open(encoding="utf-8", newline="") as source:
-        text = source.read()
-    scan_text = mask_fenced_blocks(text)
+    text = read_markdown(path)
+    scan_text = scan_contract(text)
     return WorkItem(path=path, text=text, scan_text=scan_text, metadata=parse_metadata(scan_text))
 
 
-def mask_fenced_blocks(text: str) -> str:
-    """Hide fenced Markdown contents while preserving line offsets."""
-    lines = text.splitlines(keepends=True)
-    masked: list[str] = []
-    fence: tuple[str, int] | None = None
-    for line in lines:
-        marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
-        content_end = len(line.rstrip("\r\n"))
-        if fence is None and marker:
-            fence = (marker.group(1)[0], len(marker.group(1)))
-            masked.append(" " * content_end + line[content_end:])
-            continue
-        if fence is not None:
-            closing = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$", line.rstrip("\r\n"))
-            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
-                fence = None
-            masked.append(" " * content_end + line[content_end:])
-            continue
-        masked.append(line)
-    return "".join(masked)
+def scan_contract(text: str) -> str:
+    return scan_markdown(text, lambda line: METADATA_RE.fullmatch(line) or line.rstrip(" \t") == "<!-- WORK_ITEM:REPLACE -->")
 
 
 def ensure_repo(value: str | Path) -> Path:
@@ -316,30 +300,29 @@ def render_index(items: list[WorkItem], existing: str | None) -> str:
     block = "\n".join(lines)
     if existing is None:
         return "# 研发 Work Item 索引\n\n" + block + "\n"
-    starts = existing.count(INDEX_START)
-    ends = existing.count(INDEX_END)
-    if starts != ends or starts > 1:
-        raise DevWorkError("work-item index has mismatched managed markers")
-    if starts == 1 and existing.index(INDEX_END) < existing.index(INDEX_START):
-        raise DevWorkError("work-item index has reversed managed markers")
-    if starts == 1:
-        start = existing.index(INDEX_START)
-        end = existing.index(INDEX_END, start) + len(INDEX_END)
-        return existing[:start] + block + existing[end:]
-    return existing.rstrip() + "\n\n" + block + "\n"
+    starts, ends = index_markers(existing, INDEX_START, INDEX_END)
+    if len(starts) != len(ends) or len(starts) > 1:
+        raise DevWorkError("index contains mismatched or duplicate managed-block markers")
+    newline = line_ending(existing)
+    block = block.replace("\n", newline)
+    if starts:
+        if ends[0] < starts[0]:
+            raise DevWorkError("work-item index has reversed managed markers")
+        return existing[:starts[0]] + block + existing[ends[0] + len(INDEX_END):]
+    return existing.rstrip() + newline * 2 + block + newline
 
 
 def sync_index(repo: Path) -> Path:
     directory = work_directory(repo)
     index = directory / "index.md"
-    existing = index.read_text(encoding="utf-8") if index.exists() else None
+    existing = read_markdown(index) if index.exists() else None
     atomic_write(index, render_index(discover_work_items(repo), existing))
     return index
 
 
 def write_item_and_index(repo: Path, item: WorkItem, text: str, updates: dict[str, str]) -> None:
     """Verify the updated item and restore it if the index write fails."""
-    scan = mask_fenced_blocks(text)
+    scan = scan_contract(text)
     updated = WorkItem(item.path, text, scan, parse_metadata(scan))
     if updated.metadata != {**item.metadata, **updates}:
         raise DevWorkError("metadata update did not produce the expected values")
@@ -348,7 +331,7 @@ def write_item_and_index(repo: Path, item: WorkItem, text: str, updates: dict[st
         raise DevWorkError("invalid updated Work Item: " + "; ".join(errors))
     items = [updated if candidate.path == item.path else candidate for candidate in discover_work_items(repo)]
     index = work_directory(repo) / "index.md"
-    existing = index.read_text(encoding="utf-8") if index.exists() else None
+    existing = read_markdown(index) if index.exists() else None
     rendered = render_index(items, existing)
     atomic_write(item.path, text)
     try:
@@ -362,10 +345,10 @@ def work_index_errors(repo: Path) -> list[str]:
     index = work_directory(repo) / "index.md"
     if not index.exists():
         return ["work-item index is missing"]
-    current = index.read_text(encoding="utf-8")
+    current = read_markdown(index)
     try:
         expected = render_index(discover_work_items(repo), current)
-    except DevWorkError as exc:
+    except (DevWorkError, MarkdownScanError) as exc:
         return [str(exc)]
     return [] if current == expected else ["work-item index is stale or inconsistent"]
 
@@ -618,7 +601,93 @@ def canonical_feature_validation_errors(
     return errors
 
 
-def deferred_work_errors(repo: Path, source: str, requirement: str, follow_up: str) -> list[str]:
+def decision_links(body: str) -> list[str]:
+    value = field_value(body, "关联需求")
+    return [part.strip() for part in value.split(",")] if value else []
+
+
+def valid_decision_links(links: list[str], req_ids: set[str]) -> bool:
+    return len(links) == len(set(links)) and set(links) <= req_ids
+
+
+def has_approval_details(decision: str) -> bool:
+    for field in ("决定", "证据"):
+        value = field_value(decision, field) or ""
+        if has_placeholder(value) or re.fullmatch(r"(?:TODO|TBD|待确认|待补充|不适用)(?:[：:].*)?", value, re.IGNORECASE):
+            return False
+    return True
+
+
+def deferral_decision_error(req_id: str, reference: str, decision: str | None, req_ids: set[str]) -> str | None:
+    if decision is None:
+        return f"deferred requirement {req_id} references unknown decision {reference}"
+    if field_value(decision, "状态") not in {"RESOLVED", "DEFERRED"}:
+        return f"deferred requirement {req_id} decision {reference} must be resolved"
+    links = decision_links(decision)
+    if links and req_id not in links:
+        return f"deferred decision {reference} does not cover {req_id}"
+    if not valid_decision_links(links, req_ids):
+        return f"deferred decision {reference} has invalid requirement links"
+    if not has_approval_details(decision):
+        return f"deferred decision {reference} requires approved scope and evidence"
+    return None
+
+
+def inherited_acceptance_error(item: WorkItem, received: re.Match[str], original: str) -> str | None:
+    body = received.group(0)
+    criteria = field_value(body, "验收标准")
+    label = f"receiving requirement {item.work_id}/{received.group(1)}"
+    original_criteria = field_value(original, "验收标准")
+    if field_value(body, "需求") != field_value(original, "需求"):
+        return f"{label} must carry source requirement text"
+    if not has_placeholder(criteria) and criteria == original_criteria:
+        return None
+    reference = field_value(body, "验收变更依据")
+    decision = next((
+        match.group(0) for match in records(section(item.scan_text, "## 决策"), "DEC")
+        if match.group(1) == reference
+    ), "")
+    related = decision_links(decision)
+    req_ids = {match.group(1) for match in records(section(item.scan_text, "## 范围与验收"), "REQ")}
+    if (
+        not has_placeholder(original_criteria) and not has_placeholder(criteria)
+        and field_value(decision, "状态") == "RESOLVED"
+        and received.group(1) in related and valid_decision_links(related, req_ids)
+        and field_value(decision, "原验收标准") == original_criteria
+        and field_value(decision, "批准验收标准") == criteria
+        and has_approval_details(decision)
+    ):
+        return None
+    return f"{label} must inherit source acceptance criteria or cite an approved acceptance change"
+
+
+def receiving_requirement_error(repo: Path, item: WorkItem, received: re.Match[str], source: str) -> str | None:
+    work_id, _, req_id = source.partition("/")
+    if not WORK_ID_RE.fullmatch(work_id) or not re.fullmatch(r"REQ-[0-9]+", req_id) or work_id == item.work_id:
+        return f"invalid source requirement: {source}"
+    path = work_directory(repo) / f"{work_id}.md"
+    if not path.is_file():
+        return f"missing source requirement: {source}"
+    original = read_work_item(path)
+    if original.work_id != work_id or structural_errors(original):
+        return f"invalid source Work Item: {work_id}"
+    if original.metadata["work-status"] == "cancelled":
+        return f"source Work Item {work_id} is cancelled"
+    requirements = {match.group(1): match.group(0) for match in records(section(original.scan_text, "## 范围与验收"), "REQ")}
+    body = requirements.get(req_id)
+    if body is None:
+        return f"missing source requirement: {source}"
+    if field_value(body, "状态") != "DEFERRED" or field_value(body, "后续工作") != item.work_id:
+        return f"source requirement {source} does not defer to {item.work_id}"
+    reference = field_value(body, "延期依据") or ""
+    decision = next((
+        match.group(0) for match in records(section(original.scan_text, "## 决策"), "DEC")
+        if match.group(1) == reference
+    ), None)
+    return deferral_decision_error(req_id, reference, decision, set(requirements)) or inherited_acceptance_error(item, received, body)
+
+
+def deferred_work_errors(repo: Path, source: str, original: str, follow_up: str) -> list[str]:
     path = work_directory(repo) / f"{follow_up}.md"
     label = f"deferred requirement {source} follow-up work {follow_up}"
     if not path.exists():
@@ -633,16 +702,20 @@ def deferred_work_errors(repo: Path, source: str, requirement: str, follow_up: s
         match for match in records(section(item.scan_text, "## 范围与验收"), "REQ")
         if field_value(match.group(0), "来源需求") == source
     ]
-    if len(matches) != 1 or field_value(matches[0].group(0), "需求") != requirement:
+    if len(matches) != 1:
         return [f"{label} must carry source {source} and its requirement text"]
-    if status == "closed":
-        match = matches[0]
+    match = matches[0]
+    error = inherited_acceptance_error(item, match, original)
+    if error:
+        return [error]
+    if status in {"handoff-ready", "closed"}:
         body = match.group(0)
         basis = item.metadata.get("verification-basis", "")
         git_required = has_git_basis(item)
         verifies_git = V2_BASIS_RE.fullmatch(basis) is not None
         verified = any(
             field_value(check.group(0), "关联需求") == match.group(1)
+            and field_value(check.group(0), "验收标准") == field_value(body, "验收标准")
             and field_value(check.group(0), "状态") == "PASS"
             and not has_placeholder(field_value(check.group(0), "证据"))
             and (not git_required or (verifies_git and field_value(check.group(0), "证据基线") == basis))
@@ -676,7 +749,6 @@ def gate_errors(
     verification_blocks = records(verification, "VER")
     risk_blocks = records(section(item.scan_text, "## 风险"), "RSK")
     decision_blocks = records(decisions, "DEC")
-    decision_requirements = {}
 
     if target in {"clarified", "planned", "implementing", "verifying", "handoff-ready", "closed"}:
         requirement_ids = {match.group(1) for match in requirement_blocks}
@@ -684,12 +756,9 @@ def gate_errors(
             body = decision.group(0)
             if field_value(body, "状态") == "BLOCKER":
                 errors.append("BLOCKER decision remains")
-            linked = field_value(body, "关联需求")
-            if linked:
-                ids = [value.strip() for value in linked.split(",")]
-                decision_requirements[decision.group(1)] = ids
-                if len(ids) != len(set(ids)) or not set(ids) <= requirement_ids:
-                    errors.append(f"decision {decision.group(1)} has invalid requirement links: {linked}")
+            linked = decision_links(body)
+            if not valid_decision_links(linked, requirement_ids):
+                errors.append(f"decision {decision.group(1)} has invalid requirement links: {', '.join(linked)}")
 
     if target in {"planned", "implementing", "verifying", "handoff-ready", "closed"}:
         if not requirement_blocks:
@@ -773,29 +842,33 @@ def gate_errors(
                 errors.append(f"requirement {match.group(0).splitlines()[0]} lacks verification")
             if has_placeholder(field_value(body, "验证证据")):
                 errors.append(f"requirement {match.group(0).splitlines()[0]} lacks verification evidence")
-            if status == "VERIFIED" and not any(field_value(block.group(0), "关联需求") == req_id and field_value(block.group(0), "状态") == "PASS" for block in verification_blocks):
-                errors.append(f"requirement {req_id} requires a PASS VER")
+            source = field_value(body, "来源需求")
+            if source and repo is not None:
+                error = receiving_requirement_error(repo, item, match, source)
+                if error:
+                    errors.append(error)
+            if status == "VERIFIED" and not any(
+                field_value(block.group(0), "关联需求") == req_id
+                and field_value(block.group(0), "状态") == "PASS"
+                and (not source or field_value(block.group(0), "验收标准") == field_value(body, "验收标准"))
+                for block in verification_blocks
+            ):
+                suffix = " covering its acceptance criteria" if source else ""
+                errors.append(f"requirement {req_id} requires a PASS VER{suffix}")
             if status == "DEFERRED":
                 basis = field_value(body, "延期依据") or ""
                 follow_up = field_value(body, "后续工作") or ""
                 if not re.fullmatch(r"DEC-[0-9]+", basis) or not WORK_ID_RE.fullmatch(follow_up):
                     errors.append(f"deferred requirement {req_id} needs DEC approval and follow-up WORK")
                 else:
-                    decision = decision_bodies.get(basis)
-                    if decision is None:
-                        errors.append(f"deferred requirement {req_id} references unknown decision {basis}")
-                    elif field_value(decision, "状态") not in {"RESOLVED", "DEFERRED"}:
-                        errors.append(f"deferred requirement {req_id} decision {basis} must be resolved")
-                    else:
-                        if basis in decision_requirements and req_id not in decision_requirements[basis]:
-                            errors.append(f"deferred decision {basis} does not cover {req_id}")
-                        if any(has_placeholder(field_value(decision, field)) for field in ("决定", "证据")):
-                            errors.append(f"deferred decision {basis} requires approved scope and evidence")
+                    error = deferral_decision_error(req_id, basis, decision_bodies.get(basis), requirement_ids)
+                    if error:
+                        errors.append(error)
                     if follow_up == item.work_id:
                         errors.append(f"deferred requirement {req_id} cannot follow up with itself")
                     elif repo is not None:
                         errors.extend(deferred_work_errors(
-                            repo, f"{item.work_id}/{req_id}", field_value(body, "需求") or "", follow_up
+                            repo, f"{item.work_id}/{req_id}", body, follow_up
                         ))
         if "WORK_ITEM:REPLACE" in verification:
             errors.append("verification evidence is incomplete")
@@ -888,7 +961,7 @@ def find_work_item(repo: Path, work_id: str) -> WorkItem:
 
 
 def update_metadata(text: str, updates: dict[str, str]) -> str:
-    matches = [match for match in METADATA_RE.finditer(mask_fenced_blocks(text)) if match.group(1) in updates]
+    matches = [match for match in METADATA_RE.finditer(scan_contract(text)) if match.group(1) in updates]
     if sorted(match.group(1) for match in matches) != sorted(updates):
         raise DevWorkError("each updated metadata field must occur exactly once")
     for match in reversed(matches):
@@ -897,33 +970,46 @@ def update_metadata(text: str, updates: dict[str, str]) -> str:
 
 
 def reset_fields(text: str, replacements: dict[tuple[str, str], str], empty_baseline: bool = False) -> str:
-    for match in reversed(list(FIELD_RE.finditer(mask_fenced_blocks(text)))):
+    scan = scan_contract(text)
+    for match in reversed(list(FIELD_RE.finditer(scan))):
         field, raw_value = match.groups()
         replacement = replacements.get((field, raw_value.strip()))
         if empty_baseline and field == "证据基线":
             replacement = "pending"
         if replacement is not None:
-            text = text[:match.start(2)] + replacement + text[match.end(2):]
+            start = match.start(2)
+            end = start + len(raw_value.rstrip())
+            if not raw_value.strip():
+                start = scan.index("：", match.end(1), start) + 1
+                text = text[:start] + replacement + text[start:]
+            elif text[start:end] == scan[start:end]:
+                text = text[:start] + replacement + text[end:]
+            else:
+                # Replace visible words and leave embedded comment bytes in place.
+                words = list(re.finditer(r"\S+", raw_value))
+                for word in reversed(words):
+                    value = replacement if word is words[0] else ""
+                    text = text[:start + word.start()] + value + text[start + word.end():]
     return text
 
 
 def invalidate_evidence(text: str) -> str:
-    records = list(RECORD_RE.finditer(mask_fenced_blocks(text)))
+    records = list(RECORD_RE.finditer(scan_contract(text)))
     for record in reversed(records):
         if record.group(2) in {"VER", "REV"}:
             block = reset_fields(text[record.start():record.end()], {("状态", "PASS"): "OPEN"}, empty_baseline=True)
             text = text[:record.start()] + block + text[record.end():]
-    scan = mask_fenced_blocks(text)
+    scan = scan_contract(text)
     regression = re.search(r"^## 用户回归[ \t]*(?=\r?$)", scan, re.MULTILINE)
     if regression:
         following = SECTION_RE.search(scan, regression.end())
         end = following.start() if following else len(scan)
-        block = reset_fields(text[regression.end():end], {
+        block = reset_fields(text[regression.start():end], {
             ("用户回归结果", "passed"): "pending",
             ("用户回归结果", "failed"): "pending",
             ("用户回归结果", "not-required"): "pending",
         })
-        text = text[:regression.end()] + block + text[end:]
+        text = text[:regression.start()] + block + text[end:]
     return text
 
 
@@ -945,7 +1031,7 @@ def migrate_work_item(repo: Path, work_id: str) -> None:
         text = text[:pos] + newline + "<!-- verification-basis: pending -->" + text[pos:]
         updates["verification-basis"] = "pending"
     newline = "\r\n" if "\r\n" in text else "\n"
-    for match in reversed(list(RECORD_RE.finditer(mask_fenced_blocks(text)))):
+    for match in reversed(list(RECORD_RE.finditer(scan_contract(text)))):
         if match.group(2) in {"VER", "REV"} and field_value(match.group(0), "证据基线") is None:
             pos = match.end()
             prefix = "" if pos == 0 or text[pos - 1] in "\r\n" else newline
@@ -1073,7 +1159,7 @@ def main() -> int:
             return 1
         print("OK")
         return 0
-    except (DevWorkError, OSError) as error:
+    except (DevWorkError, MarkdownScanError, OSError) as error:
         print(f"ERROR\t{error}", file=sys.stderr)
         return 2
 

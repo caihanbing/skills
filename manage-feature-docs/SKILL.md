@@ -100,7 +100,7 @@ Read [references/document-contract.md](references/document-contract.md) before c
    ```
 
 3. Refuse to overwrite an existing document. If a related document already exists, update it instead.
-4. Replace every `FEATURE_DOCS:REPLACE` marker with verified content, `待确认：<reason>`, or `不适用：<reason>`.
+4. Replace every `FEATURE_DOCS:REPLACE` marker with visible verified content, `待确认：<reason>`, or `不适用：<reason>`. The structural validator ignores ordinary HTML comments and fenced examples as sources of contract fields.
 5. Follow the section order, fixed subheadings, record shapes, and writing style in the document contract. Do not improvise a different format for each feature.
 
 ### Update an existing feature document

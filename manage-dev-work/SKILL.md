@@ -28,6 +28,7 @@ For a new feature, behavior change, or bug fix, invoke `$grill-me` before creati
    - verification and review: [verification-policy.md](references/verification-policy.md);
    - release or user regression: [release-handoff.md](references/release-handoff.md).
 6. Record confirmed expectations and observable criteria under `## 范围与验收`. In a resolved DEC, link the relevant REQ IDs and record the scope, criteria, actual confirmation reference, and a short summary. For a user-confirmed deferral, record the approved scope and link the follow-up as described in the Work Item contract.
+7. Carry both the original requirement and its acceptance criteria into a receiving REQ. If the criteria change, obtain explicit confirmation and use the linked DEC and PASS VER fields in the Work Item contract. Preserve commented history and record fresh evidence as visible fields after actually running the checks.
 
 ## Merge concurrent edits
 

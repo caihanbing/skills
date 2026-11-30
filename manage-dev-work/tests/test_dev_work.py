@@ -496,7 +496,7 @@ class DevWorkTests(unittest.TestCase):
             follow_up.write_text(follow_up.read_text().replace(
                 "**需求**：WORK_ITEM:REPLACE",
                 "**来源需求**：WORK-20260906-001/REQ-001\n- **需求**：已完成证据",
-            ), encoding="utf-8")
+            ).replace("**验收标准**：WORK_ITEM:REPLACE", "**验收标准**：已完成证据"), encoding="utf-8")
             path.write_text(text, encoding="utf-8")
             errors = DEV_WORK.gate_errors(DEV_WORK.read_work_item(path), "handoff-ready", repo)
             self.assertFalse(any("follow-up WORK" in error or "follow-up work" in error for error in errors), errors)
@@ -1221,6 +1221,7 @@ class FinalAcceptanceTests(unittest.TestCase):
         self.path.write_text(approval)
         backlink = f"- **来源需求**：{self.work_id}/REQ-001\n"
         linked = other_text.replace("- **需求**：", backlink + "- **需求**：", 1)
+        linked = linked.replace("### VER-001 — 验证项\n", "### VER-001 — 验证项\n\n- **验收标准**：已完成证据\n")
         cases = (
             (other_text, "must carry source"),
             (linked.replace("work-status: intake", "work-status: cancelled"), "cancelled"),
@@ -1265,3 +1266,140 @@ class FinalAcceptanceTests(unittest.TestCase):
         self.assertTrue(DEV_WORK.read_work_item(self.path).metadata["verification-basis"].startswith("impl-v2 "))
         self.assertNotIn("状态**：PASS", self.path.read_text())
         self.assertIn("用户回归结果**：pending", self.path.read_text())
+
+    def test_commented_acceptance_and_plan_are_not_effective(self):
+        self.make_item()
+        original = self.path.read_text()
+        for value, gate, error in (
+            ("- **验收标准**：已完成证据", "planned", "requires 验收标准"),
+            ("- [x] 已完成", "verifying", "implementation plan is incomplete"),
+        ):
+            with self.subTest(gate=gate):
+                self.path.write_text(original.replace(value, f"<!--\n{value}\n-->"))
+                self.assertIn(error, " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, gate)))
+        backtick = chr(96)
+        self.path.write_text(original.replace(
+            "- **验收标准**：已完成证据",
+            chr(92) + backtick + " <!-- archive " + backtick + "\n- **验收标准**：已完成证据\n-->",
+        ))
+        self.assertIn("requires 验收标准", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "planned")))
+
+    def test_commented_ver_and_rev_do_not_pass_real_handoff(self):
+        self.make_item()
+        original = self.path.read_text()
+        for target in ("clarified", "planned", "implementing", "verifying"):
+            self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, target))
+        text = self.path.read_text()
+        ver = text.partition("## 验证\n")[2].partition("## 代码审查")[0]
+        self.path.write_text(text.replace("## 验证\n" + ver, "## 验证\n<!--\n" + ver + "-->\n\n"))
+        before = self.contents()
+        self.assertIn("requires a PASS VER", " ".join(DEV_WORK.transition_work_item(self.repo, self.work_id, "handoff-ready")))
+        self.assertEqual(before, self.contents())
+
+        review = text.partition("## 代码审查\n")[2].partition("## 发布与回滚")[0]
+        self.path.write_text(text.replace("risk-level: low", "risk-level: medium").replace(
+            "## 代码审查\n" + review, "## 代码审查\n<!--\n" + review + "-->\n\n"
+        ))
+        self.assertIn("review must pass", " ".join(DEV_WORK.transition_work_item(self.repo, self.work_id, "handoff-ready")))
+
+    def test_comments_preserve_history_during_crlf_migration_and_reentry(self):
+        self.make_item()
+        original = self.path.read_text()
+        archive = (
+            "<!-- historical\n<!-- work-status: closed -->\n<!-- verification-basis: pending -->\n"
+            "## 验证\n### VER-999 — 历史\n- **状态**：PASS\n- **证据基线**：old\n-->\n"
+        )
+        text = original.replace(
+            "- **状态**：PASS", "- **状态**：PASS <!-- inline history -->"
+        ).replace("## 工作概述", archive + "## 工作概述")
+        self.path.write_bytes(text.replace("\n", "\r\n").encode())
+        self.path.chmod(0o640)
+        for target in ("clarified", "planned", "implementing"):
+            self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, target))
+        DEV_WORK.migrate_work_item(self.repo, self.work_id)
+        for target in ("verifying", "implementing", "verifying"):
+            self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, target))
+        updated = self.path.read_bytes()
+        self.assertIn(archive.replace("\n", "\r\n").encode(), updated)
+        self.assertIn("状态**：OPEN <!-- inline history -->".encode(), updated)
+        self.assertNotIn(b"\n", updated.replace(b"\r\n", b""))
+        self.assertEqual(0o640, self.path.stat().st_mode & 0o777)
+
+    def test_regression_comment_at_end_of_heading_is_not_rewritten(self):
+        text = ("## 用户回归 <!-- 历史\n- **用户回归结果**：passed\n-->\n"
+                "- **用户回归结果**：not-required\n")
+        self.assertEqual(text.replace("not-required", "pending"), DEV_WORK.invalidate_evidence(text))
+        historical = "<!-- archive\nold digest -->"
+        text = "### VER-001\n- **证据基线**：" + historical + "\n"
+        expected = "### VER-001\n- **证据基线**：pending" + historical + "\n"
+        self.assertEqual(expected, DEV_WORK.invalidate_evidence(text))
+
+    def test_unclosed_comment_never_supplies_work_item_fields(self):
+        self.make_item()
+        self.path.write_text(self.path.read_text().replace("## 范围与验收", "<!--\n## 范围与验收"))
+        with self.assertRaisesRegex(ValueError, "unclosed HTML comment"):
+            DEV_WORK.validate_work_item(self.repo, self.work_id, "planned")
+
+    def test_index_keeps_crlf_and_ignores_markers_in_comments_and_fences(self):
+        self.make_item()
+        opening, closing = DEV_WORK.INDEX_START, DEV_WORK.INDEX_END
+        archive = f"<!-- example\n{opening}\n{closing}\n-->\n```\n{opening}\n{closing}\n```\n"
+        index = (archive + self.index.read_text()).replace("\n", "\r\n").encode()
+        self.index.write_bytes(index)
+        DEV_WORK.sync_index(self.repo)
+        self.assertEqual(index, self.index.read_bytes())
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, self.work_id))
+        malformed = ("~~~\r\n" + f"{opening}\r\n{closing}\r\n").encode()
+        self.index.write_bytes(malformed)
+        with self.assertRaisesRegex(ValueError, "unclosed fenced block"):
+            DEV_WORK.sync_index(self.repo)
+        self.assertEqual(malformed, self.index.read_bytes())
+
+    def test_deferred_acceptance_and_pass_ver_must_trace_inherited_or_approved_scope(self):
+        self.make_item()
+        other = DEV_WORK.init_work_item(self.repo, "WORK-20260907-001", "承接", "change", "low", ())
+        self.helper._complete_low_risk_item(other)
+        source_text = self.path.read_text().replace("**验收标准**：已完成证据", "**验收标准**：无权限时拒绝").replace(
+            "**状态**：VERIFIED\n- **延期依据**：不适用：未延期。",
+            "**状态**：DEFERRED\n- **延期依据**：DEC-001", 1,
+        ).replace("**后续工作**：不适用：未延期。", f"**后续工作**：{other.stem}", 1)
+        self.path.write_text(source_text)
+        received = other.read_text().replace("- **需求**：", f"- **来源需求**：{self.work_id}/REQ-001\n- **需求**：", 1)
+        received = received.replace("**验收标准**：已完成证据", "**验收标准**：无权限时拒绝")
+        received = received.replace("### VER-001 — 验证项\n", "### VER-001 — 验证项\n\n- **验收标准**：无权限时拒绝\n")
+        other.write_text(received)
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready"))
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, other.stem, "handoff-ready"))
+        other.write_text(received.replace("**验收标准**：无权限时拒绝", "**验收标准**：页面显示"))
+        for work_id in (self.work_id, other.stem):
+            self.assertIn("acceptance criteria", " ".join(DEV_WORK.validate_work_item(self.repo, work_id, "handoff-ready")))
+        closed = received.replace("work-status: intake", "work-status: closed")
+        other.write_text(closed.replace("验收标准**：无权限时拒绝", "验收标准**：页面显示", 2).replace(
+            "**验收标准**：页面显示", "**验收标准**：无权限时拒绝", 1
+        ))
+        self.assertIn("completed evidence", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "closed")))
+        revised = closed.replace("**验收标准**：无权限时拒绝", "**验收标准**：无权限时隐藏入口")
+        revised = revised.replace("## 变更影响", "- **验收变更依据**：DEC-001\n\n## 变更影响", 1)
+        revised = revised.replace("- **关联需求**：\n", "- **关联需求**：REQ-001\n"
+                                  "- **原验收标准**：无权限时拒绝\n- **批准验收标准**：无权限时隐藏入口\n", 1)
+        other.write_text(revised)
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, self.work_id, "closed"))
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, other.stem, "closed"))
+        for invalid in (
+            revised.replace("**原验收标准**：无权限时拒绝", "**原验收标准**：不相干"),
+            revised.replace("**关联需求**：REQ-001\n- **原验收标准**", "**关联需求**：REQ-001, REQ-999\n- **原验收标准**"),
+            revised.replace("**证据**：已完成证据\n- **关联需求**", "**证据**：TODO\n- **关联需求**"),
+        ):
+            other.write_text(invalid)
+            self.assertIn("acceptance criteria", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "closed")))
+        other.write_text(received)
+        self.path.write_text(source_text.replace("延期依据**：DEC-001", "延期依据**：DEC-999", 1))
+        self.assertIn("unknown decision", " ".join(DEV_WORK.validate_work_item(self.repo, other.stem, "handoff-ready")))
+        self.path.write_text(source_text.replace("work-status: intake", "work-status: cancelled"))
+        self.assertIn("cancelled", " ".join(DEV_WORK.validate_work_item(self.repo, other.stem, "handoff-ready")))
+        self.path.write_text(source_text)
+        other.write_text(received.replace("work-status: intake", "work-status: handoff-ready").replace(
+            "### VER-001 — 验证项\n\n- **验收标准**：无权限时拒绝",
+            "### VER-001 — 验证项\n\n- **验收标准**：页面显示",
+        ))
+        self.assertIn("completed evidence", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")))

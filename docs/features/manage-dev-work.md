@@ -6,7 +6,7 @@
 <!-- feature-status: active -->
 <!-- feature-summary: 面向仓库本地研发工作的 Work Item 生命周期、质量门禁与 Feature Docs Closeout。 -->
 <!-- last-verified: 2026-11-30 -->
-<!-- code-basis: impl-v2 sha256:00cd6e8b30e797fc31475cef0b4bbdc8775af9f82c7c36ac1c7aabe9a88f029a -->
+<!-- code-basis: impl-v2 sha256:231e95a48d2d69ad43af97b9fa685c1327dd85256c5f73189ae16cacb2be4215 -->
 
 ## 快速上下文
 
@@ -42,9 +42,9 @@
 ### 不变量
 
 - 新 Work Item 默认使用日期和 12 位小写十六进制后缀，原三位流水号仍有效。Feature ID 使用小写 kebab-case，文件名必须与对应 ID 匹配。
-- 元数据块紧邻一级标题且字段唯一。创建和更新日期以及格式受支持的创建基线必须有值。记录 ID 必须合法、唯一并位于对应章节。结构化字段按单行读取。
+- 元数据块紧邻一级标题且字段唯一。常规 HTML 注释及 fenced 示例的内容不参与解析。记录 ID 必须合法、唯一并位于对应章节。结构化字段按单行读取。
 - 计划阶段每个影响维度恰好出现一次，值只能是 `affected` 或 `none`；被标记为 `affected` 的维度必须满足对应最低风险等级。
-- `VER-*` 引用已声明的 `REQ-*`。延期需要有记载范围与证据的 DEC，接收项通过 `来源需求` 反向关联，并保存原始需求内容。已关闭的接收项用关联的 VERIFIED REQ 和 PASS VER 证明完成。已取消的接收项无效。
+- `VER-*` 引用已声明的 `REQ-*`。延期需要有记载范围与证据的 DEC，接收项通过 `来源需求` 反向关联并继承源需求与验收标准。变化时记录用户确认的 DEC 与前后标准。接收项进入交付就绪或关闭后，源项也核对 VERIFIED REQ 和覆盖有效验收标准的 PASS VER。已取消的源项或接收项无效。
 - Git 验证、交付、关闭和迁移要求当前环境能够生成 Git 快照。工作项头部记录过 Git 基线时，Git 元数据缺失会阻断流程。管理文档本身不计入实现摘要。
 - 有 `feature-ids` 时，关闭证据必须按相同顺序列出每个 Feature ID，且每个文档都必须通过 canonical Feature Docs 合约校验。
 
@@ -63,16 +63,18 @@
 ## 架构与代码地图
 
 - `manage-dev-work/SKILL.md` — 定义生命周期、澄清门、风险门、Feature Docs Closeout 规则和公开 CLI；调用方按此恢复或推进 Work Item。
-- `manage-dev-work/scripts/dev_work.py` 的常量与 `WorkItem` — 定义状态、迁移、记录状态、风险等级、影响维度、元数据和回归字段。
+- `manage-dev-work/scripts/dev_work.py` 的常量与 `WorkItem` 定义状态、迁移、记录状态、风险等级、影响维度、元数据和回归字段。
+- `scripts/contract_markdown.py` 保留换行与偏移，屏蔽普通 HTML 注释和 fenced 示例。索引写入只使用有效托管标记。
 - `manage-dev-work/scripts/dev_work.py: init_work_item`、`discover_work_items` — 校验输入、分配随机 ID、创建 Work Item 和初始化目录。
 - `manage-dev-work/scripts/dev_work.py: render_index`、`sync_index`、`work_index_errors` — 生成受标记包围的索引区块，校验目录与 Work Item 元数据是否一致。
-- `manage-dev-work/scripts/dev_work.py: read_work_item`、`mask_fenced_blocks`、`structural_errors` — 读取文档、屏蔽 fenced Markdown，并执行元数据、标题、日期、记录 ID、类型和状态结构校验。
+- `manage-dev-work/scripts/dev_work.py: read_work_item`、`scan_contract`、`structural_errors` — 读取文档、屏蔽普通注释和 fenced Markdown，并执行元数据、标题、日期、记录 ID、类型和状态结构校验。
 - `manage-dev-work/scripts/dev_work.py: gate_errors` — 按目标状态实施澄清、计划、实现、验证、交付和关闭门禁，并检查需求/验证/决策/风险之间的引用关系。
 - `manage-dev-work/scripts/implementation_snapshot.py`、`dev_work.py: verification_basis` — 对有效实现路径、文件类型、模式和内容计算 v2 验证基线。
 - `manage-dev-work/scripts/dev_work.py: canonical_feature_validation_errors` — 默认调用 `../manage-feature-docs/scripts/feature_docs.py validate-contract`；Git 使用 `fresh`，非 Git 使用 `structural`，也支持命令行覆盖 validator 路径。
 - `manage-dev-work/scripts/dev_work.py: transition_work_item`、`validate_work_item`、`main` — 执行状态迁移、结构/门禁校验、字段更新和 CLI 输出；校验失败时不改变状态。
 - `manage-dev-work/assets/work-item-template.md` — 初始化模板和固定记录形状；`references/workflow.md`、`work-item-contract.md`、`verification-policy.md`、`release-handoff.md` — 补充流程与证据契约。
-- `manage-dev-work/tests/test_dev_work.py`、`tests/test_cross_skill_integration.py` — 覆盖状态机、质量门、快照新鲜度、Feature Doc Closeout 和 sibling validator 集成；`docs/work-items/*.md` — 当前已有的历史实施记录。
+- `manage-dev-work/tests/test_dev_work.py` 覆盖状态机、注释保护、延期验收、快照和关闭门。
+- `tests/test_cross_skill_integration.py` 是独立仓库级集成测试，覆盖快照一致性、校验器和双分支索引恢复。两个 Skill 发行包分别包含自己目录内的测试。
 
 ## API、事件与任务
 
@@ -156,7 +158,7 @@
 - 新需求确认由 `grill-me` 委托 `grilling` 执行。CLI 校验工作记录与状态，用户确认由 Skill 流程落实。
 - CLI 支持 Python 3.8 及以上，使用标准库和延迟求值的类型注解。Git 仓库的 fresh 验证依赖 Git CLI；非 Git 工作区可完成 structural 路径。
 - 默认目录约定为 `docs/work-items/`、`docs/features/` 和 `docs/superpowers/`；模板为 `manage-dev-work/assets/work-item-template.md`。
-- Feature closeout 默认查找仓库同级 `manage-feature-docs/scripts/feature_docs.py`；可通过 `transition`/`close` 的 `--feature-validator` 指定替代脚本，但替代脚本必须提供 `validate-contract` 命令。
+- Feature closeout 默认查找仓库同级 `manage-feature-docs/scripts/feature_docs.py`；可为 `validate --gate closed`、`transition --to closed` 和 `close` 指定同一个 `--feature-validator`。替代脚本提供 `validate-contract` 命令。
 - 没有环境变量、配置文件、Feature Flag、数据库连接、缓存、消息队列或外部服务依赖；索引由 CLI 根据现有文件重建。
 
 ## 可观测性与运维
@@ -170,11 +172,11 @@
 
 ### 已执行
 
-- 2026-11-30，HEAD `7714a513543f`，验证时工作区含本次改动。
-- Python 3.8.10 和 3.14.8 各通过 167 项。Skill 内测试为 Feature Docs 76 项和 Dev Work 88 项，另有仓库级跨 Skill 测试 3 项。
-- 临时 Git 和原生非 Git 工作区均完成联合 CLI 生命周期，覆盖缺失档案拒绝关闭、关闭预检和实际关闭。两份快照脚本字节一致。
-- 7 个真实 Codex 隔离只读单轮场景通过人工判读，覆盖需求确认、完整需求、紧急修复、范围变化、跨会话续做、跨 Skill 转交和分支合并。
-- 上轮的 146 项由发行包范围内的 143 项（72 + 71）及独立仓库级 3 项组成。引用评测复跑了包内 143 项。
+- 2026-11-30，HEAD `453ee7126167`，验证时工作区含本次改动。
+- Python 3.8 和 3.14 各通过 179 项。Feature Docs 81 项、Dev Work 95 项，另有 3 项独立仓库级集成。
+- Git 与原生非 Git 的源项和接收项均完成闭环，错误验收证据及缺失档案均被拦截。两份快照脚本和两份扫描脚本分别字节一致。
+- 3 个真实 Codex 隔离只读单轮场景经人工判读通过，覆盖延期交接、验收变化确认和历史证据恢复。
+- 上轮 167 项由两个 Skill 发行包范围内的 164 项和 3 项独立仓库集成组成。
 
 ### 未执行
 
@@ -227,6 +229,14 @@
 - **后续动作**：只有出现服务化集成需求时，才在 Work Item 中补充基于仓库证据的发布/回归交接，并另行设计外部系统集成。
 
 ## 变更记录
+
+### 2026-11-30 — 修复注释解析与延期验收继承
+
+- **状态**：已完成
+- **变化**：屏蔽注释中的契约和历史证据，延期继承源验收或引用批准 DEC，PASS VER 记录有效验收。来源与接收项共用批准判定，并复核已交付接收项的证据。
+- **原因**：防止历史注释充当有效契约，并核对延期的验证范围。
+- **兼容性**：新旧 ID 和历史结构读取延续。活动延期交付按当前证据契约核验。
+- **验证**：双 Python 版本测试、两种工作区联合 CLI 闭环和三个隔离行为场景通过。
 
 ### 2026-11-30 — 收敛确定性校验与交接证据
 

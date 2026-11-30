@@ -300,3 +300,34 @@ class SingleLineFieldTests(unittest.TestCase):
 
     def test_title_ignores_surrounding_horizontal_whitespace(self):
         self.assertEqual([], validate_text(base_document_text().replace("# 示例功能\n", "# 　示例功能　\n", 1)))
+
+    def test_html_comment_cannot_supply_change_field(self):
+        text = base_document_text().replace(
+            "- **变化**：创建测试文档。", "<!--\n- **变化**：创建测试文档。\n-->"
+        )
+        self.assertIn("one non-empty **变化**", " ".join(validate_text(text)))
+
+    def test_comment_and_fence_examples_leave_metadata_and_layout_valid(self):
+        example = "<!-- outer\n<!-- feature-id: fake -->\n## 业务行为\n[example](absent.md)\n-->\n"
+        literal = "这行含有行内代码 " + chr(96) + "<!--" + chr(96) + "。"
+        text = base_document_text().replace("## 快速上下文", example + "## 快速上下文\n\n" + literal)
+        self.assertEqual([], validate_text(text.replace("\n", "\r\n")))
+
+    def test_template_marker_in_a_populated_section_is_still_reported(self):
+        text = base_document_text().replace(
+            "## 快速上下文", "## 快速上下文\n\n<!-- FEATURE_DOCS:REPLACE | 补充说明。 -->"
+        )
+        self.assertIn("unresolved placeholder", " ".join(validate_text(text)))
+
+    def test_index_preserves_commented_and_fenced_markers(self):
+        start, end = FEATURE_DOCS.INDEX_START, FEATURE_DOCS.INDEX_END
+        example = f"<!-- outer\n{start}\n{end}\n-->\n~~~\n{start}\n{end}\n~~~\n"
+        content = (example + FEATURE_DOCS.render_index(None, [])).replace("\n", "\r\n")
+        self.assertEqual(content, FEATURE_DOCS.render_index(content, []))
+        with self.assertRaisesRegex(ValueError, "unclosed fenced block"):
+            FEATURE_DOCS.render_index(f"~~~\n{start}\n{end}\n", [])
+
+    def test_unclosed_comment_is_rejected_during_contract_scan(self):
+        text = base_document_text().replace("## 变更记录", "<!--\n## 变更记录")
+        with self.assertRaisesRegex(ValueError, "unclosed HTML comment"):
+            validate_text(text)

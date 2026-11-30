@@ -45,7 +45,7 @@ Preserve this exact order of level-two headings:
 
 Write concise Chinese current-state prose. Use backticks for paths, symbols, commands, configuration keys, and protocol fields. Use bullets for facts, numbered lists for flows, and tables only for repeated fields. Use `待确认：<原因与确认方式>` only after the user explicitly defers a non-blocking item.
 
-Keep metadata comments, structured fields and change-history headings on single lines. Supply each required field once with a non-blank value on the same line as its label. The same rule applies to legacy user-regression fields. Fenced examples are ignored.
+Keep metadata comments, structured fields and change-history headings on single lines. Supply each required field once with a non-blank value on the same line as its label. The same rule applies to legacy user-regression fields. Fenced examples and ordinary HTML comments cannot supply headings, records or fields. An unclosed ordinary comment fails validation. Top-level metadata, live index markers and reserved template placeholders keep their existing roles.
 
 For frontend features, use existing sections to record evidenced entry points, user flows, loading/empty/error states, responsive and accessibility behavior, and verification where applicable. Link the design system and durable visual artifacts rather than duplicating them. Backend-only features need no UI-specific content. Do not add or reorder required headings.
 

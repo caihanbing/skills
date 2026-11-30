@@ -26,7 +26,7 @@
 - **状态**：OPEN
 - **延期依据**：不适用：未延期。
 - **后续工作**：不适用：未延期。
-<!-- For a deferred requirement's receiving REQ, add 来源需求 as WORK-…/REQ-… and copy the originating 需求 value. -->
+<!-- For a deferred requirement's receiving REQ, add 来源需求 as WORK-…/REQ-… and copy the original 需求 and 验收标准. If the user approves changed criteria, add 验收变更依据 and complete the linked DEC. -->
 
 ## 变更影响
 
@@ -58,6 +58,7 @@
 - **取舍**：WORK_ITEM:REPLACE
 - **证据**：WORK_ITEM:REPLACE
 - **关联需求**：
+<!-- An acceptance-change DEC records 原验收标准, 批准验收标准 and the user's actual confirmation. -->
 
 ## 风险
 
@@ -86,6 +87,7 @@
 - **状态**：OPEN
 - **证据基线**：pending
 - **证据**：WORK_ITEM:REPLACE
+<!-- For a receiving REQ, repeat its effective 验收标准 in the VER before recording PASS. -->
 
 ## 代码审查
 

@@ -18,6 +18,7 @@ from typing import Iterable
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contract_markdown import MarkdownScanError, index_markers, line_ending, read_markdown, scan_markdown
 from implementation_snapshot import snapshot, SnapshotError
 
 
@@ -127,30 +128,13 @@ def parse_metadata(text: str) -> dict[str, str]:
     return {match.group(1): match.group(2).strip() for match in METADATA_RE.finditer(text)}
 
 
-def mask_fenced_blocks(text: str) -> str:
-    """Hide fenced-code contents while preserving newlines and offsets."""
-    lines = text.splitlines(keepends=True)
-    masked: list[str] = []
-    fence: tuple[str, int] | None = None
-    for line in lines:
-        marker = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", line)
-        if fence is None and marker:
-            fence = (marker.group(1)[0], len(marker.group(1)))
-            masked.append(" " * (len(line.rstrip("\r\n"))) + line[len(line.rstrip("\r\n")) :])
-            continue
-        if fence is not None:
-            closing = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$", line.rstrip("\r\n"))
-            if closing and closing.group(1)[0] == fence[0] and len(closing.group(1)) >= fence[1]:
-                fence = None
-            masked.append(" " * (len(line.rstrip("\r\n"))) + line[len(line.rstrip("\r\n")) :])
-            continue
-        masked.append(line)
-    return "".join(masked)
+def scan_contract(text: str) -> str:
+    return scan_markdown(text, lambda line: METADATA_RE.fullmatch(line) or bool(re.fullmatch(r"<!--[ \t]*FEATURE_DOCS:REPLACE(?:[ \t]*\|[^\r\n]*)?[ \t]*-->[ \t]*", line)))
 
 
 def read_document(path: Path) -> FeatureDocument:
-    text = path.read_text(encoding="utf-8")
-    scan_text = mask_fenced_blocks(text)
+    text = read_markdown(path)
+    scan_text = scan_contract(text)
     return FeatureDocument(path=path, text=text, scan_text=scan_text, metadata=parse_metadata(scan_text))
 
 
@@ -280,17 +264,17 @@ def render_index(existing: str | None, documents: Iterable[FeatureDocument]) -> 
     if existing is None:
         return "# 功能技术档案索引\n\n本索引用于跨会话定位稳定功能档案。\n\n" + block + "\n"
 
-    start_count = existing.count(INDEX_START)
-    end_count = existing.count(INDEX_END)
-    if start_count != end_count or start_count > 1:
+    starts, ends = index_markers(existing, INDEX_START, INDEX_END)
+    if len(starts) != len(ends) or len(starts) > 1:
         raise FeatureDocsError("index contains mismatched or duplicate managed-block markers")
-    if start_count == 1:
-        start = existing.index(INDEX_START)
-        end = existing.index(INDEX_END, start) + len(INDEX_END)
-        return existing[:start] + block + existing[end:]
-
-    separator = "" if existing.endswith("\n\n") else "\n" if existing.endswith("\n") else "\n\n"
-    return existing + separator + "## 功能档案索引\n\n" + block + "\n"
+    newline = line_ending(existing)
+    block = block.replace("\n", newline)
+    if starts:
+        if ends[0] < starts[0]:
+            raise FeatureDocsError("index has reversed managed markers")
+        return existing[:starts[0]] + block + existing[ends[0] + len(INDEX_END):]
+    separator = "" if existing.endswith(newline * 2) else newline if existing.endswith(newline) else newline * 2
+    return existing + separator + "## 功能档案索引" + newline * 2 + block + newline
 
 
 def template_path() -> Path:
@@ -320,13 +304,7 @@ def command_init(args: argparse.Namespace) -> int:
         raise FeatureDocsError(f"feature ID already exists in another document: {feature_id}")
 
     index_path = directory / "index.md"
-    existing_index = index_path.read_text(encoding="utf-8") if index_path.exists() else None
-    if existing_index is not None:
-        start_count = existing_index.count(INDEX_START)
-        end_count = existing_index.count(INDEX_END)
-        if start_count != end_count or start_count > 1:
-            raise FeatureDocsError("index contains mismatched or duplicate managed-block markers")
-
+    existing_index = read_markdown(index_path) if index_path.exists() else None
     source = template_path().read_text(encoding="utf-8")
     replacements = {
         "{{FEATURE_TITLE}}": title,
@@ -339,7 +317,8 @@ def command_init(args: argparse.Namespace) -> int:
     for placeholder, value in replacements.items():
         rendered = rendered.replace(placeholder, value)
 
-    new_document = FeatureDocument(target, rendered, mask_fenced_blocks(rendered), parse_metadata(mask_fenced_blocks(rendered)))
+    scan = scan_contract(rendered)
+    new_document = FeatureDocument(target, rendered, scan, parse_metadata(scan))
     updated_index = render_index(existing_index, [*existing_documents, new_document])
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -683,7 +662,7 @@ def command_sync_index(args: argparse.Namespace) -> int:
     if not documents:
         raise FeatureDocsError(f"no feature documents found in {feature_directory(repo)}")
     index_path = feature_directory(repo) / "index.md"
-    existing = index_path.read_text(encoding="utf-8") if index_path.exists() else None
+    existing = read_markdown(index_path) if index_path.exists() else None
     atomic_write_text(index_path, render_index(existing, documents))
     print(index_path)
     return 0
@@ -722,14 +701,14 @@ def command_validate(args: argparse.Namespace) -> int:
     if not index_path.exists():
         all_errors.append((index_path, "missing index"))
     else:
-        current = index_path.read_text(encoding="utf-8")
+        current = read_markdown(index_path)
         try:
             expected = render_index(current, documents)
             if current != expected:
                 all_errors.append((index_path, "managed index block is stale or inconsistent"))
-        except FeatureDocsError as exc:
+        except (FeatureDocsError, MarkdownScanError) as exc:
             all_errors.append((index_path, str(exc)))
-        index_doc = FeatureDocument(index_path, current, mask_fenced_blocks(current), {})
+        index_doc = FeatureDocument(index_path, current, scan_contract(current), {})
         for target in broken_local_links(index_doc, repo):
             all_errors.append((index_path, f"broken local Markdown link: {target}"))
 
@@ -802,7 +781,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return args.handler(args)
-    except (FeatureDocsError, SnapshotError, OSError) as exc:
+    except (FeatureDocsError, MarkdownScanError, SnapshotError, OSError) as exc:
         print(f"ERROR\t{exc}", file=sys.stderr)
         return 2
 
