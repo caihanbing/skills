@@ -6,7 +6,7 @@
 <!-- feature-status: active -->
 <!-- feature-summary: 面向仓库本地研发工作的 Work Item 生命周期、质量门禁与 Feature Docs Closeout。 -->
 <!-- last-verified: 2026-11-30 -->
-<!-- code-basis: impl-v2 sha256:7807231ea9d9f17648e5810a6d2a08015ed8eff5a8251e0bea0eed468a7cd567 -->
+<!-- code-basis: impl-v2 sha256:00cd6e8b30e797fc31475cef0b4bbdc8775af9f82c7c36ac1c7aabe9a88f029a -->
 
 ## 快速上下文
 
@@ -42,22 +42,22 @@
 ### 不变量
 
 - 新 Work Item 默认使用日期和 12 位小写十六进制后缀，原三位流水号仍有效。Feature ID 使用小写 kebab-case，文件名必须与对应 ID 匹配。
-- 元数据块必须紧邻一级标题且字段唯一；必需二级标题、记录 ID 和固定结构不能缺失或重复。
+- 元数据块紧邻一级标题且字段唯一。创建和更新日期以及格式受支持的创建基线必须有值。记录 ID 必须合法、唯一并位于对应章节。结构化字段按单行读取。
 - 计划阶段每个影响维度恰好出现一次，值只能是 `affected` 或 `none`；被标记为 `affected` 的维度必须满足对应最低风险等级。
-- `VER-*` 只能引用已声明的 `REQ-*`；已验证需求必须有匹配的 `PASS` 验证记录；延期需求必须引用已解决/延期的决策和另一个真实 Work Item。
-- `handoff-ready` 与 `closed` 使用进入 `verifying` 时记录的实现快照；管理文档本身不计入实现工作区指纹。
+- `VER-*` 引用已声明的 `REQ-*`。延期需要有记载范围与证据的 DEC，接收项通过 `来源需求` 反向关联，并保存原始需求内容。已关闭的接收项用关联的 VERIFIED REQ 和 PASS VER 证明完成。已取消的接收项无效。
+- Git 验证、交付、关闭和迁移要求当前环境能够生成 Git 快照。工作项头部记录过 Git 基线时，Git 元数据缺失会阻断流程。管理文档本身不计入实现摘要。
 - 有 `feature-ids` 时，关闭证据必须按相同顺序列出每个 Feature ID，且每个文档都必须通过 canonical Feature Docs 合约校验。
 
 ## 业务行为
 
 - `manage-dev-work/references/specialist-routing.md` 将编码、UI 和复杂技术图任务分别按条件路由至 `ponytail`、`impeccable` 和 `archify`；专项产物按验证基线规则处理，收尾按归档模式回到 Feature Docs。
 
-- Skill 入口对每个新开发或修复请求执行 `grill-me`。收到明确确认后，将用户预期和验收标准写入范围与验收章节，将确认来源写入决策记录。原范围的确认可复用。
+- Skill 入口对每个新开发或修复请求执行 `grill-me`。将明确确认的用户预期和验收标准写入 REQ，用 DEC 记录关联 REQ、确认来源和摘要，以及用户确认的延期范围。同一范围转交或续做可复用已有确认。
 - 研发人员或 Agent 以 `init` 创建 `intake` 状态的 Work Item；模板预置一个需求、决策、风险、计划、验证、审查、发布、用户回归和长期知识提炼记录。
-- `clarified` 要求不再存在 `BLOCKER` 决策；`planned` 还要求至少一个完整需求与验收标准、所有影响维度明确，以及开放决策/风险具有确认路径。
+- `clarified` 要求没有 `BLOCKER` 决策，已填写的 DEC 关联需求必须存在；`planned` 还要求至少一个完整需求与验收标准、所有影响维度明确，以及开放决策/风险具有确认路径。
 - `implementing` 要求存在格式正确的具体计划，允许未完成事项；`verifying` 要求保留计划全部完成、实施证据完整，并写入实现验证快照。
 - `handoff-ready` 要求需求验证证据、全部验证记录为 `PASS`、中高风险最新审查为 `PASS`、风险不再为 `OPEN`，并完成用户回归交接；高风险还必须有发布和回滚策略，bugfix 还必须完整记录根因、失败机制、修复和回归保护。
-- `closed` 要求用户回归结果与“是否需要用户回归”一致，并完成长期 Feature Docs 证据和文档合约校验；用户回归需要真实用户确认通过时，CLI 不会代替确认。
+- `closed` 要求回归已通过或明确无需回归，并具有完整的 Feature Docs、提炼结果和档案合约证据。用户确认由 Skill 和操作者记录，CLI 校验可确定的字段和引用。
 - Markdown Work Item 是人与 CLI 共同消费的兼容接口；旧 Work Item 可在结构校验阶段缺少 `verification-basis`，但 Git 仓库的交付/关闭门禁仍要求新鲜验证基线。
 
 ## 架构与代码地图
@@ -79,7 +79,7 @@
 ### CLI 生命周期命令
 
 - **签名**：`python3 manage-dev-work/scripts/dev_work.py init|status|validate|transition|close --repo <repo> ...`。
-- **输入**：`init` 接收 `--title`、`--type feature|bugfix|change`、`--risk low|medium|high`，可选 `--id` 和多个 `--features`；`status`/`validate`/`transition`/`close` 接收 Work Item ID，迁移命令还接收 `--to`，交付/关闭可接收 `--feature-validator`。
+- **输入**：`init` 接收 `--title`、`--type feature|bugfix|change`、`--risk low|medium|high`，可选 `--id` 和多个 `--features`；`status`/`validate`/`transition`/`close` 接收 Work Item ID，迁移命令还接收 `--to`，关闭预检、关闭迁移和 `close` 可接收 `--feature-validator`。
 - **输出**：`init` 输出新 Work Item 路径；`status` 输出制表符分隔的 ID、状态、风险和标题；成功校验/迁移输出 `OK`；失败以 `ERROR` 写入 stderr 并返回非零退出码。
 - **错误**：仓库、ID、类型、风险、文件存在性、迁移关系、结构或目标状态门禁不满足时拒绝操作；`init` 不覆盖既有 Work Item。
 - **消费者与兼容性**：研发人员、Agent、脚本和本地 CI 可直接调用；命令依赖固定的 Markdown 契约，不承诺 HTTP、RPC 或远程 API 兼容性。
@@ -94,10 +94,10 @@
 
 ### Feature Docs Closeout 接口
 
-- **签名**：`transition ... --to handoff-ready` 或 `close`；可选 `--feature-validator <path-to-feature_docs.py>`。
+- **签名**：`validate ... --gate closed`、`transition ... --to closed` 或 `close`，均可传入 `--feature-validator <path-to-feature_docs.py>`。
 - **输入**：Work Item 的 `feature-ids` 与长期知识提炼中的 Feature Docs 列表，默认 validator 为仓库同级 `manage-feature-docs/scripts/feature_docs.py`，且该脚本必须支持 `validate-contract`。
 - **输出**：每个关联 Feature Doc 的 canonical structural/fresh 校验结果；任一文档缺失、元数据不匹配、合约不完整或实现快照过期都会阻断关闭。
-- **错误与兼容性**：Git 仓库关闭使用 `validate-contract --mode fresh`；非 Git 工作区仅使用 structural。`--feature-validator` 用于默认 sibling 路径不可用的仓库布局，不改变校验模式。
+- **错误与兼容性**：Git 仓库关闭使用 `validate-contract --mode fresh`；非 Git 工作区仅使用 structural。`--feature-validator` 用于默认 sibling 路径不可用的仓库布局。校验模式由有效工作区基线决定。
 
 ### 事件与后台任务
 
@@ -118,10 +118,10 @@
 2. `intake → clarified` 只允许在结构有效且没有 `BLOCKER` 决策时迁移；`blocked` 只能恢复到 `clarified` 或取消，异常路径不会自动绕过澄清。
 3. `clarified → planned` 检查需求与验收标准、14 个影响维度、风险最低等级，以及开放决策/风险的确认路径。
 4. `planned → implementing` 检查实施计划至少有一项且格式合法，允许未勾选项；`implementing` 允许在补充实现或处理失败验证后继续。
-5. `implementing → verifying` 检查保留的计划项全部完成、需求已有实现证据，然后用 `verification_basis` 写入当前有效实现的 v2 摘要；实现内容变化时失效旧 PASS 和已通过的用户回归。
+5. `implementing → verifying` 检查保留的计划项全部完成、需求已有实现证据，然后用 `verification_basis` 写入当前有效实现的 v2 摘要；重新进入验证时清除旧 PASS 和已记录的回归结果。验收条件改变后也要按该路径重新验证，即使实现摘要一致。
 6. `verifying → handoff-ready` 检查基线仍匹配，所有需求有验证证据，验证记录全部 `PASS`，中高风险最新审查通过，风险已处理，用户回归交接字段完整；高风险还检查发布/回滚策略。
 7. `handoff-ready → closed` 检查用户回归结果（需要回归时必须是 `passed`，不需要时必须是 `not-required`）、Feature Docs 证据及每个关联文档的 canonical 校验；成功后更新状态、更新时间并同步索引。
-8. 每次成功迁移都更新 `work-status` 和 `updated`；仅进入 `verifying` 时写入 `verification-basis`。任一门禁失败都返回错误，不更新 Work Item 状态。
+8. 状态迁移写入前，用同一规则匹配和重解析元数据，核对状态、更新时间与验证基线。校验失败保留原工作项和索引。
 
 ## 异常与边界条件
 
@@ -130,6 +130,7 @@
 - **状态迁移跳跃或异常状态路径非法 — 当前行为**：`transition_work_item` 返回 `invalid transition`；**恢复或风险**：按允许的相邻状态推进，失败验证/审查需回到 `implementing`。
 - **元数据、固定章节、记录 ID、日期或索引结构不合约 — 当前行为**：结构校验报告缺失、重复、非法日期、标题/文件名不一致或索引过期；**恢复或风险**：修复对应 Markdown 后重新运行 `validate`，日期解析错误不会继续写入错误状态。
 - **规划证据不足 — 当前行为**：缺少需求、验收、完整影响值、风险等级或开放决策/风险确认路径时阻断 `planned`；**恢复或风险**：补齐可核验事实，否则工作保持当前状态。
+- **Git 基线异常 — 当前行为**：已有 Git 基线时检测元数据缺失，并报告 Git 损坏或快照计算失败。回到有效 Git 工作区后才能推进。
 - **验证快照过期 — 当前行为**：实现文件、未跟踪嵌套文件、非管理 Markdown、非 ASCII 文件或重命名会使 `verification-basis` 不匹配，阻断交付/关闭；**恢复或风险**：回到 `implementing` 完成变更后重新进入 `verifying`。
 - **Feature Doc 缺失、ID 顺序不一致或 canonical 合约失败 — 当前行为**：交付阶段可暂不阻断，关闭阶段阻断并返回对应 Feature Doc 错误；**恢复或风险**：补齐稳定 Feature Doc、关闭证据并使用同一实现快照重新验证。
 - **中高风险或 bugfix 证据不足 — 当前行为**：缺少通过审查、发布/回滚策略、风险处理、bugfix 闭环或真实回归结果时不能关闭；**恢复或风险**：补齐证据，避免把实现完成误当成验证完成。
@@ -153,7 +154,7 @@
 ## 配置与依赖
 
 - 新需求确认由 `grill-me` 委托 `grilling` 执行。CLI 校验工作记录与状态，用户确认由 Skill 流程落实。
-- 运行时依赖 Python 3 标准库；源码使用 `str | Path` 类型语法，运行环境需支持该语法。Git 仓库的 fresh 验证依赖 Git CLI；非 Git 工作区可完成 structural 路径。
+- CLI 支持 Python 3.8 及以上，使用标准库和延迟求值的类型注解。Git 仓库的 fresh 验证依赖 Git CLI；非 Git 工作区可完成 structural 路径。
 - 默认目录约定为 `docs/work-items/`、`docs/features/` 和 `docs/superpowers/`；模板为 `manage-dev-work/assets/work-item-template.md`。
 - Feature closeout 默认查找仓库同级 `manage-feature-docs/scripts/feature_docs.py`；可通过 `transition`/`close` 的 `--feature-validator` 指定替代脚本，但替代脚本必须提供 `validate-contract` 命令。
 - 没有环境变量、配置文件、Feature Flag、数据库连接、缓存、消息队列或外部服务依赖；索引由 CLI 根据现有文件重建。
@@ -169,14 +170,17 @@
 
 ### 已执行
 
-- 2026-11-30，HEAD `735845918671`，验证时工作区含本次未提交的改动。
-- Python 3.8 和 3.14 各通过 146 项测试，覆盖碰撞重试、新旧 ID、延期引用、双分支合并和索引重建。只读行为演练覆盖紧急修复、完整需求确认、既有确认复用与变更范围重访。
+- 2026-11-30，HEAD `7714a513543f`，验证时工作区含本次改动。
+- Python 3.8.10 和 3.14.8 各通过 167 项。Skill 内测试为 Feature Docs 76 项和 Dev Work 88 项，另有仓库级跨 Skill 测试 3 项。
+- 临时 Git 和原生非 Git 工作区均完成联合 CLI 生命周期，覆盖缺失档案拒绝关闭、关闭预检和实际关闭。两份快照脚本字节一致。
+- 7 个真实 Codex 隔离只读单轮场景通过人工判读，覆盖需求确认、完整需求、紧急修复、范围变化、跨会话续做、跨 Skill 转交和分支合并。
+- 上轮的 146 项由发行包范围内的 143 项（72 + 71）及独立仓库级 3 项组成。引用评测复跑了包内 143 项。
 
 ### 未执行
 
 - 多进程并发初始化、迁移和索引重建测试 — 现有测试未覆盖文件锁或跨文件事务；并行写入风险已记录在“并发与幂等”和“已知问题与后续工作”。
 - 真实服务部署、重启、消息消费和用户回归 — 当前 Skill 没有运行时服务或外部拓扑，因此本档案不要求此类回归。
-- 多版本 Python/Git 矩阵和非 Git 生产式工作流 — 当前验证基于本机 Python 3、Git 仓库和仓库内自动化测试，剩余兼容性需在目标环境单独执行。
+- 跨宿主多轮评测及跨平台 Git 版本矩阵未执行。
 
 ## 关键决策
 
@@ -189,7 +193,7 @@
 
 ### DEC-002 — 以验证快照约束交付与关闭
 
-- **决定**：进入 `verifying` 时记录 v2 有效实现摘要，`handoff-ready`/`closed` 及 PASS 证据必须匹配；管理文档目录不计入摘要。
+- **决定**：Git 下进入 `verifying` 时记录 v2 有效实现摘要。交付/关闭及 PASS 证据必须匹配。Git 基线丢失时阻断迁移与交付，重新验证时重置旧结果。管理文档目录不计入摘要。
 - **原因**：阻止在验证后修改实现却继续沿用旧验证结论，同时允许 Feature/Work 文档在知识收尾阶段更新。
 - **取舍**：Git 仓库获得强新鲜度保证；legacy Work Item 仍可做 structural 校验，但 Git 交付/关闭需要补齐新基线。
 - **证据**：`scripts/implementation_snapshot.py` 和 `scripts/dev_work.py` 的 `verification_basis`、`gate_errors`，以及 `test_rejects_stale_verification_basis` 和相关 Git 回归测试。
@@ -223,6 +227,14 @@
 - **后续动作**：只有出现服务化集成需求时，才在 Work Item 中补充基于仓库证据的发布/回归交接，并另行设计外部系统集成。
 
 ## 变更记录
+
+### 2026-11-30 — 收敛确定性校验与交接证据
+
+- **状态**：已完成
+- **变化**：修复记录解析与写入核对，保护验证模式，收紧阶段门禁和延期反向引用，并统一关闭预检与执行的自定义校验器。
+- **原因**：消除异常退出和错误放行，保持需求与交付证据可恢复。
+- **兼容性**：旧流水号、随机 ID、历史结构读取和原生非 Git 生命周期继续支持。活动延期项按现行证据规则交付。
+- **验证**：双 Python 版本的 Skill 测试、仓库集成、Git 与非 Git 联合关闭流程以及隔离行为场景通过。
 
 ### 2026-11-30 — 前置需求确认并降低分支合并冲突
 

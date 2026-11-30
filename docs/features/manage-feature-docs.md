@@ -6,7 +6,7 @@
 <!-- feature-status: active -->
 <!-- feature-summary: 以仓库证据创建、查找、核验和维护稳定功能的技术档案。 -->
 <!-- last-verified: 2026-11-30 -->
-<!-- code-basis: impl-v2 sha256:7807231ea9d9f17648e5810a6d2a08015ed8eff5a8251e0bea0eed468a7cd567 -->
+<!-- code-basis: impl-v2 sha256:00cd6e8b30e797fc31475cef0b4bbdc8775af9f82c7c36ac1c7aabe9a88f029a -->
 
 ## 快速上下文
 
@@ -46,14 +46,14 @@
 - `manage-feature-docs/agents/openai.yaml` 设置 `allow_implicit_invocation: false`，Skill 面向显式调用。
 - 首选用户指定仓库，否则使用当前 Git 根目录；按 ID、标题、别名和正文检索并读取可能匹配项。
 - 只读请求不修改文件；审计对照实现识别漂移，只有用户要求修复时才修改；已完成工作可归档或更新。
-- 新功能、增量需求和缺陷修复先经 `grill-me` 调用 `grilling`。既有实现用于核实当前事实，待实现的行为与可观察验收标准由用户明确确认。信息齐全时只确认一份摘要。同一范围转交或续做时复用确认，范围变化时重新确认受影响部分。
+- 新功能、增量需求和缺陷修复先经 `grill-me` 调用 `grilling`。既有实现用于核实当前事实，待实现的行为与可观察验收标准由用户明确确认。信息齐全时只确认一份摘要。转交时附实际确认来源、内容摘要、验收条件和已确认延期范围。同一范围转交或续做时复用确认，范围或验收变化后重新确认受影响部分。
 - 用户回归的服务操作和临时发布事实放在关联 Work Item；新档案不增加旧版 `用户回归准备` 章节。
 
 ## 架构与代码地图
 
 - `manage-feature-docs/SKILL.md`：操作选择、澄清门禁、证据采集与交接流程。
 - `manage-feature-docs/assets/feature-doc-template.md` 和 `references/document-contract.md`：固定章节、元数据与记录契约；`references/audit-policy.md` 规定新鲜度和语义审计边界。
-- `manage-feature-docs/scripts/feature_docs.py`：档案发现、模板初始化、索引重建、结构及 Git 快照校验。
+- `manage-feature-docs/scripts/feature_docs.py`：档案发现、模板初始化、索引重建、结构及 Git 快照校验。结构化记录、变更历史和旧版回归字段共用单行字段解析。
 - `manage-feature-docs/scripts/package_skill.py`：生成技能 ZIP，按允许的顶层目录筛选文件并排除符号链接、缓存及本地元数据。
 - `manage-dev-work/scripts/dev_work.py` 的 `canonical_feature_validation_errors`：关闭关联 Work Item 时调用本 Skill 的 `validate-contract`。
 - `manage-feature-docs/tests/` 与 `evals/scenarios.md`：自动化测试和代表性行为评测场景。
@@ -92,7 +92,7 @@
 
 - 目标文件或 ID 已存在 — `init` 拒绝覆盖 — 检查并维护已有档案。
 - 索引标记不匹配或重复 — 初始化或同步失败 — 修复标记后重试；初始化在索引写入异常时删除新建档案。
-- 元数据、章节、日期、占位符或本地链接不合约 — 校验报错 — 修正文档或索引后重试。
+- 元数据、章节、日期、占位符或本地链接不合约时返回错误。结构化字段必须在同一行填值，后续字段和 fenced 示例无法补足空值。
 - 实际实现内容改变 — fresh 报告基线不匹配 — 重新对照实现并记录新基线。
 - 非 Git 工作区 — structural 支持 `no-git; working-tree=unknown`，fresh 失败 — 不能声称已建立 Git 实现快照。
 - 非唯一或不明确的功能归属 — Skill 要求用户澄清 — CLI 的查找排序不能代替归属判断。
@@ -113,7 +113,7 @@
 ## 配置与依赖
 
 - 新研发请求的确认依赖 `grill-me` 和它委托的 `grilling`，由执行者在 Skill 阶段完成。
-- CLI 与打包脚本使用 Python 标准库；Git 快照功能依赖 Git CLI，模板路径由脚本位置确定。
+- CLI 与打包脚本支持 Python 3.8 及以上，使用 Python 标准库；Git 快照功能依赖 Git CLI，模板路径由脚本位置确定。
 - 默认位置和结构由 `SKILL.md`、`assets/feature-doc-template.md` 与 `references/document-contract.md` 定义；无服务配置、数据库、消息队列、缓存或外部网络依赖。
 - Work Item 关闭时默认使用同级 Feature Docs 校验脚本，也可通过 `--feature-validator` 指定；Git 仓库使用 fresh，非 Git 使用 structural。
 
@@ -127,13 +127,16 @@
 
 ### 已执行
 
-- 2026-11-30，HEAD `735845918671`，验证时工作区含本次未提交的改动。
-- Python 3.8 和 3.14 各通过 146 项测试，覆盖碰撞重试、新旧 ID、延期引用、双分支合并和索引重建。只读行为演练覆盖紧急修复、完整需求确认、既有确认复用与变更范围重访。
+- 2026-11-30，HEAD `7714a513543f`，验证时工作区含本次改动。
+- Python 3.8.10 和 3.14.8 各通过 167 项。Skill 内测试为 Feature Docs 76 项和 Dev Work 88 项，另有仓库级跨 Skill 测试 3 项。
+- 临时 Git 和原生非 Git 工作区均完成联合 CLI 生命周期，覆盖缺失档案拒绝关闭、关闭预检和实际关闭。两份快照脚本字节一致。
+- 7 个真实 Codex 隔离只读单轮场景通过人工判读，覆盖需求确认、完整需求、紧急修复、范围变化、跨会话续做、跨 Skill 转交和分支合并。
+- 上轮的 146 项由发行包范围内的 143 项（72 + 71）及独立仓库级 3 项组成。引用评测复跑了包内 143 项。
 
 ### 未执行
 
-- 跨宿主的批量模型行为评测未运行。本次行为证据来自只读场景演练。
-- 多进程并发写入和多版本 Python/Git 矩阵 — 本次未执行；并发竞争及环境兼容性仍受现有测试范围限制。
+- 行为评测覆盖上述隔离单轮场景。跨宿主多轮回归未执行。
+- 多进程共享单个工作区写入及跨平台 Git 版本矩阵未执行。
 
 ## 关键决策
 
@@ -166,6 +169,14 @@
 - **后续动作**：维护档案时继续执行语义审计；如需证明模型行为，另行运行行为评测并记录结果。
 
 ## 变更记录
+
+### 2026-11-30 — 收敛确定性校验与交接证据
+
+- **状态**：已完成
+- **变化**：统一元数据、结构字段、变更记录和旧回归字段的行边界校验，并补全研发交接的确认与延期信息。
+- **原因**：消除异常退出和错误放行，保持需求与交付证据可恢复。
+- **兼容性**：沿用原档案结构和快照协议。空白必填字段及不合规的变更记录标题会报错。
+- **验证**：双 Python 版本的 Skill 测试、仓库集成、Git 与非 Git 联合关闭流程以及隔离行为场景通过。
 
 ### 2026-11-30 — 前置需求确认并降低分支合并冲突
 

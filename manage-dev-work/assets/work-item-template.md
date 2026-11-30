@@ -26,6 +26,7 @@
 - **状态**：OPEN
 - **延期依据**：不适用：未延期。
 - **后续工作**：不适用：未延期。
+<!-- For a deferred requirement's receiving REQ, add 来源需求 as WORK-…/REQ-… and copy the originating 需求 value. -->
 
 ## 变更影响
 
@@ -56,6 +57,7 @@
 - **原因**：WORK_ITEM:REPLACE
 - **取舍**：WORK_ITEM:REPLACE
 - **证据**：WORK_ITEM:REPLACE
+- **关联需求**：
 
 ## 风险
 

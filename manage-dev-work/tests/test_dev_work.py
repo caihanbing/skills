@@ -493,6 +493,10 @@ class DevWorkTests(unittest.TestCase):
             )
             text = text.replace("### DEC-001 — 待决事项\n\n- **状态**：RESOLVED", "### DEC-001 — 待决事项\n\n- **状态**：RESOLVED", 1)
             follow_up = DEV_WORK.init_work_item(repo, follow_up_id, "后续工作", "change", "low", ())
+            follow_up.write_text(follow_up.read_text().replace(
+                "**需求**：WORK_ITEM:REPLACE",
+                "**来源需求**：WORK-20260906-001/REQ-001\n- **需求**：已完成证据",
+            ), encoding="utf-8")
             path.write_text(text, encoding="utf-8")
             errors = DEV_WORK.gate_errors(DEV_WORK.read_work_item(path), "handoff-ready", repo)
             self.assertFalse(any("follow-up WORK" in error or "follow-up work" in error for error in errors), errors)
@@ -1009,3 +1013,255 @@ class PreservationTests(unittest.TestCase):
             set_mode.assert_called_once()
             self.assertEqual(path.read_bytes(), b'a\r\nb\n')
             self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+
+class FinalAcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        self.helper = DevWorkTests()
+
+    def make_item(self, git=False, features=()):
+        import subprocess
+
+        if git:
+            subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+            (self.repo / "app.py").write_text("value = 1\n")
+        self.path = DEV_WORK.init_work_item(self.repo, None, "验收项目", "change", "low", features)
+        self.work_id = self.path.stem
+        self.index = self.path.with_name("index.md")
+        self.helper._complete_low_risk_item(self.path)
+
+    def contents(self):
+        return self.path.read_bytes(), self.index.read_bytes()
+
+    def test_fields_are_single_line_and_distinguish_missing_from_empty(self):
+        for newline in ("\n", "\r\n"):
+            for padding in ("", " \t"):
+                with self.subTest(newline=newline, padding=padding):
+                    field = "-\t**验收标准**：" + padding
+                    self.assertEqual("", DEV_WORK.field_value(field, "验收标准"))
+                    self.assertEqual("", DEV_WORK.field_value(field + newline + "- **实现证据**：有", "验收标准"))
+                    self.assertEqual("有效", DEV_WORK.field_value(field + "有效 \t" + newline, "验收标准"))
+        self.assertIsNone(DEV_WORK.field_value("- **实现证据**：有", "验收标准"))
+
+    def test_empty_acceptance_fails_planning_even_with_the_next_field_populated(self):
+        self.make_item()
+        text = self.path.read_text().replace("**验收标准**：已完成证据", "**验收标准**： \t")
+        self.path.write_bytes(text.replace("\n", "\r\n").encode())
+        self.assertIn("requires 验收标准", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "planned")))
+
+    def test_bad_record_id_and_wrong_section_report_cli_errors_without_writing(self):
+        import subprocess
+
+        self.make_item()
+        original = self.path.read_text()
+        for bad in ("REQ-001x", "REQ-001-2", "REQ-", "DEC-001"):
+            with self.subTest(bad=bad):
+                self.path.write_text(original.replace("### REQ-001 ", f"### {bad} ", 1))
+                before = self.contents()
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "transition", "--repo", str(self.repo),
+                     "--id", self.work_id, "--to", "clarified"],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("ERROR", result.stderr)
+                self.assertIn(bad, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(before, self.contents())
+
+    def test_metadata_updates_accept_tabs_and_preserve_crlf_and_fences(self):
+        self.make_item()
+        text = self.path.read_text().replace("<!-- work-status:", "<!-- \twork-status:\t").replace(
+            "<!-- updated:", "<!-- \tupdated:\t"
+        ).replace("<!-- verification-basis:", "<!-- \tverification-basis:\t")
+        sample = "```\n<!-- work-status: intake -->\n<!-- verification-basis: pending -->\n```\n"
+        text += sample
+        self.path.write_bytes(text.replace("\n", "\r\n").encode())
+        for target in ("clarified", "planned", "implementing", "verifying"):
+            self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, target))
+            self.assertEqual(target, DEV_WORK.read_work_item(self.path).metadata["work-status"])
+        metadata = DEV_WORK.read_work_item(self.path).metadata
+        self.assertEqual(DEV_WORK.verification_basis(self.repo), metadata["verification-basis"])
+        self.assertEqual(DEV_WORK.dt.date.today().isoformat(), metadata["updated"])
+        self.assertIn(sample.replace("\n", "\r\n").encode(), self.path.read_bytes())
+        self.assertNotIn(b"\n", self.path.read_bytes().replace(b"\r\n", b""))
+
+    def test_heading_and_metadata_trim_the_same_title_whitespace(self):
+        path = DEV_WORK.init_work_item(self.repo, None, "　标题　", "change", "low", ())
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, path.stem))
+
+    def test_metadata_cannot_be_moved_out_of_header(self):
+        self.make_item()
+        text = self.path.read_text().replace("<!-- verification-basis: pending -->\n", "")
+        self.path.write_text(text + "\n<!-- verification-basis: pending -->\n")
+        before = self.contents()
+        errors = DEV_WORK.transition_work_item(self.repo, self.work_id, "clarified")
+        self.assertIn("metadata block must be contiguous", " ".join(errors))
+        self.assertEqual(before, self.contents())
+
+    def test_ordinary_subheading_does_not_count_as_a_record(self):
+        self.make_item()
+        text = self.path.read_text().replace("## 变更影响", "### 业务说明\n\n参考信息。\n\n## 变更影响")
+        self.path.write_text(text)
+        self.assertEqual([], DEV_WORK.validate_work_item(self.repo, self.work_id, "planned"))
+
+    def test_migration_validates_metadata_before_writing(self):
+        self.make_item()
+        original = self.path.read_text().replace("work-status: intake", "work-status: implementing").replace(
+            "<!-- verification-basis: pending -->\n", ""
+        )
+        self.path.write_text(original.replace("<!-- code-basis:", "<!-- \tcode-basis:"))
+        DEV_WORK.migrate_work_item(self.repo, self.work_id)
+        self.assertEqual("pending", DEV_WORK.read_work_item(self.path).metadata["verification-basis"])
+        self.path.write_text(original.replace("<!-- code-basis:", "<!-- created: 2026-09-01 -->\n<!-- code-basis:"))
+        before = self.contents()
+        with self.assertRaisesRegex(DEV_WORK.DevWorkError, "duplicate metadata"):
+            DEV_WORK.migrate_work_item(self.repo, self.work_id)
+        self.assertEqual(before, self.contents())
+
+    def test_empty_dates_bad_baseline_and_unfinished_handoff_fields_are_rejected(self):
+        self.make_item()
+        original = self.path.read_text()
+        for key, value in (("created", ""), ("updated", " \t"), ("code-basis", ""), ("code-basis", "unsupported")):
+            with self.subTest(key=key, value=value):
+                text = re.sub(rf"^<!-- {key}:.*?-->$", f"<!-- {key}: {value} -->", original, flags=re.M)
+                self.path.write_text(text)
+                self.assertIn(key, " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id)))
+        self.path.write_text(original.replace("用户回归结果**：not-required", "用户回归结果**：invalid"))
+        self.assertIn("user regression result", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")))
+        self.path.write_text(original.replace("是否需要用户回归**：否", "是否需要用户回归**：是"))
+        self.assertIn("result conflicts", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")))
+        self.path.write_text(original.replace("提炼结果**：已完成证据", "提炼结果**：WORK_ITEM:REPLACE"))
+        self.assertIn("提炼结果", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "closed")))
+
+    def test_git_loss_blocks_handoff_close_reentry_and_migration(self):
+        import shutil
+
+        self.make_item(git=True)
+        self.assertEqual([], self.helper._to_handoff(self.repo, self.work_id))
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "implementing"))
+        (self.repo / "app.py").write_text("value = 2\n")
+        self.assertIn("verification basis", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")))
+        shutil.rmtree(self.repo / ".git")
+        before = self.contents()
+        for target in ("handoff-ready", "closed", "verifying"):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(DEV_WORK.DevWorkError, "Git metadata.*missing"):
+                    DEV_WORK.validate_work_item(self.repo, self.work_id, target)
+        with self.assertRaisesRegex(DEV_WORK.DevWorkError, "Git metadata.*missing"):
+            DEV_WORK.transition_work_item(self.repo, self.work_id, "verifying")
+        with self.assertRaisesRegex(DEV_WORK.DevWorkError, "Git metadata.*missing"):
+            DEV_WORK.migrate_work_item(self.repo, self.work_id)
+        self.assertEqual(before, self.contents())
+
+    def test_damaged_git_reports_error_and_leaves_files_intact(self):
+        import subprocess
+
+        self.make_item(git=True)
+        self.assertEqual([], self.helper._to_handoff(self.repo, self.work_id))
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "implementing"))
+        (self.repo / ".git/HEAD").unlink()
+        before = self.contents()
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "migrate", "--repo", str(self.repo), "--id", self.work_id],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("Git snapshot unavailable: invalid Git metadata", result.stderr)
+        self.assertNotIn("missing Git metadata", result.stderr)
+        self.assertEqual(before, self.contents())
+
+    def test_changed_acceptance_invalidates_evidence_with_unchanged_git_snapshot(self):
+        self.make_item(git=True)
+        self.assertEqual([], self.helper._to_handoff(self.repo, self.work_id))
+        basis = DEV_WORK.read_work_item(self.path).metadata["verification-basis"]
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "implementing"))
+        self.path.write_text(self.path.read_text().replace("验收标准**：已完成证据", "验收标准**：调整后的验收").replace(
+            "用户回归结果**：not-required", "用户回归结果**：passed"
+        ))
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "verifying"))
+        self.assertEqual(basis, DEV_WORK.read_work_item(self.path).metadata["verification-basis"])
+        self.assertNotIn("状态**：PASS", self.path.read_text())
+        self.assertIn("用户回归结果**：pending", self.path.read_text())
+        self.assertTrue(DEV_WORK.transition_work_item(self.repo, self.work_id, "handoff-ready"))
+
+    def test_confirmation_references_must_match_requirements_when_recorded(self):
+        self.make_item()
+        original = self.path.read_text()
+        self.path.write_text(original.replace("- **关联需求**：\n", "- **关联需求**：REQ-999\n"))
+        self.assertIn("REQ-999", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "clarified")))
+
+    def test_validate_closed_uses_same_custom_validator_as_close(self):
+        import subprocess
+
+        self.make_item(features=("sample-feature",))
+        self.path.write_text(self.path.read_text().replace("Feature Docs**：已完成证据", "Feature Docs**：sample-feature"))
+        self.assertEqual([], self.helper._to_handoff(self.repo, self.work_id))
+        validator = self.repo / "validator.py"
+        validator.write_text("import sys\nassert sys.argv[1] == 'validate-contract'\nassert sys.argv[-1] == 'structural'\n")
+        for command in (("validate", "--gate", "closed"), ("close",)):
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), *command, "--repo", str(self.repo), "--id", self.work_id,
+                 "--feature-validator", str(validator)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_deferred_follow_up_checks_backlink_scope_and_completed_evidence(self):
+        self.make_item()
+        other = DEV_WORK.init_work_item(self.repo, "WORK-20260907-001", "承接项目", "change", "low", ())
+        self.helper._complete_low_risk_item(other)
+        other_text = other.read_text()
+        approval = self.path.read_text().replace("**状态**：VERIFIED\n- **延期依据**：不适用：未延期。", "**状态**：DEFERRED\n- **延期依据**：DEC-001").replace(
+            "**后续工作**：不适用：未延期。", f"**后续工作**：{other.stem}"
+        )
+        self.path.write_text(approval)
+        backlink = f"- **来源需求**：{self.work_id}/REQ-001\n"
+        linked = other_text.replace("- **需求**：", backlink + "- **需求**：", 1)
+        cases = (
+            (other_text, "must carry source"),
+            (linked.replace("work-status: intake", "work-status: cancelled"), "cancelled"),
+            (linked.replace("**需求**：已完成证据", "**需求**：其他范围"), "must carry source"),
+            (linked, None),
+            (linked.replace("work-status: intake", "work-status: closed"), None),
+            (linked.replace("work-status: intake", "work-status: closed").replace(
+                "code-basis: no-git; working-tree=unknown", "code-basis: impl-v2 sha256:" + "a" * 64
+            ), "lacks completed evidence"),
+            (linked.replace("work-status: intake", "work-status: closed").replace("**状态**：PASS", "**状态**：OPEN"), "lacks completed evidence"),
+        )
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                other.write_text(text)
+                errors = DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")
+                if expected:
+                    self.assertIn(expected, " ".join(errors))
+                else:
+                    self.assertEqual([], errors)
+
+    def test_deferral_decision_must_cover_source_when_it_declares_links(self):
+        self.make_item()
+        original = self.path.read_text()
+        body = original.partition("### REQ-001 — 需求摘要")[2].partition("## 变更影响")[0]
+        deferred = original.replace("**状态**：VERIFIED\n- **延期依据**：不适用：未延期。",
+                                    "**状态**：DEFERRED\n- **延期依据**：DEC-001", 1)
+        deferred = deferred.replace("**后续工作**：不适用：未延期。", "**后续工作**：WORK-20260907-001", 1)
+        deferred = deferred.replace("## 变更影响", "### REQ-002 — 其他范围" + body + "## 变更影响", 1)
+        self.path.write_text(deferred.replace("- **关联需求**：\n", "- **关联需求**：REQ-002\n"))
+        errors = DEV_WORK.validate_work_item(self.repo, self.work_id, "handoff-ready")
+        self.assertIn("does not cover REQ-001", " ".join(errors))
+
+    def test_original_non_git_item_requires_reverification_after_git_init(self):
+        import subprocess
+
+        self.make_item()
+        self.assertEqual([], self.helper._to_handoff(self.repo, self.work_id))
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        self.assertIn("verification basis", " ".join(DEV_WORK.validate_work_item(self.repo, self.work_id, "closed")))
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "implementing"))
+        self.assertEqual([], DEV_WORK.transition_work_item(self.repo, self.work_id, "verifying"))
+        self.assertTrue(DEV_WORK.read_work_item(self.path).metadata["verification-basis"].startswith("impl-v2 "))
+        self.assertNotIn("状态**：PASS", self.path.read_text())
+        self.assertIn("用户回归结果**：pending", self.path.read_text())

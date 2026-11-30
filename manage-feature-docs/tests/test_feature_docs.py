@@ -272,3 +272,31 @@ class ExtraValidationTests(unittest.TestCase):
             text = r'`abc\` [broken](missing.md) `'
             doc = FEATURE_DOCS.FeatureDocument(repo / 'x.md', text, text, {})
             self.assertEqual(FEATURE_DOCS.broken_local_links(doc, repo), ['missing.md'])
+
+
+class SingleLineFieldTests(unittest.TestCase):
+    def test_empty_change_fields_do_not_consume_the_next_line_or_pass_at_eof(self):
+        for newline in ("\n", "\r\n"):
+            for blank in ("", " \t"):
+                with self.subTest(newline=newline, blank=blank):
+                    text = base_document_text().replace("**变化**：创建测试文档。", f"**变化**：{blank}")
+                    self.assertIn("one non-empty **变化**", " ".join(validate_text(text.replace("\n", newline))))
+                    text = base_document_text().replace("**验证**：运行单元测试。", f"**验证**：{blank}").rstrip("\n")
+                    self.assertIn("one non-empty **验证**", " ".join(validate_text(text.replace("\n", newline))))
+
+    def test_structured_and_regression_fields_require_unique_nonempty_values(self):
+        text = base_document_text().replace(
+            "## 关键决策\n\n不适用：测试文档。",
+            "## 关键决策\n\n### 决策\n\n- **决定**：\n- **决定**：有效\n"
+            "- **原因**：有\n- **取舍**：有\n- **证据**：有",
+        )
+        self.assertIn("one non-empty **决定**", " ".join(validate_text(text)))
+        text = with_regression_block(base_document_text(), regression_block({"操作顺序": " \t"}))
+        self.assertIn("one non-empty **操作顺序**", " ".join(validate_text(text.replace("\n", "\r\n"))))
+
+    def test_valid_tab_delimited_fields_work_with_crlf(self):
+        text = base_document_text().replace("- **", "-\t**").replace("**：", "**： \t")
+        self.assertEqual([], validate_text(text.replace("\n", "\r\n")))
+
+    def test_title_ignores_surrounding_horizontal_whitespace(self):
+        self.assertEqual([], validate_text(base_document_text().replace("# 示例功能\n", "# 　示例功能　\n", 1)))

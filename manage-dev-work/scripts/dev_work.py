@@ -23,9 +23,25 @@ WORK_ID_RE = re.compile(r"^WORK-(\d{8})-(?:[0-9a-f]{12}|\d{3})$")
 WORK_ID_FORMATS = "WORK-YYYYMMDD-<12 lowercase hex digits> or legacy WORK-YYYYMMDD-NNN"
 FEATURE_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 METADATA_RE = re.compile(
-    r"^<!--\s*(work-id|work-title|work-type|work-status|risk-level|feature-ids|created|updated|code-basis|verification-basis):\s*(.*?)\s*-->\r?$",
+    r"^<!--[ \t]*(work-id|work-title|work-type|work-status|risk-level|feature-ids|created|updated|code-basis|verification-basis):[ \t]*([^\r\n]*?)[ \t]*-->[ \t]*(?=\r?$)",
     re.MULTILINE,
 )
+FIELD_RE = re.compile(r"^-[ \t]+\*\*([^\r\n]+?)\*\*：[ \t]*([^\r\n]*)", re.MULTILINE)
+TITLE_RE = re.compile(r"^#[ \t]+(?=[^\r\n]*\S)([^\r\n]+)", re.MULTILINE)
+SECTION_RE = re.compile(r"^##[ \t]+[^\r\n]*", re.MULTILINE)
+RECORD_HEADING_RE = re.compile(r"^###[ \t]+(?:REQ|DEC|RSK|VER|REV)(?![A-Za-z])[^\r\n]*", re.MULTILINE)
+RECORD_RE = re.compile(
+    r"^###[ \t]+((REQ|DEC|RSK|VER|REV)-([0-9]+))(?=[ \t\r\n]|$)[^\r\n]*"
+    r"(?:\r?\n|$).*?(?=^#{2,3}[ \t]|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+V2_BASIS_RE = re.compile(r"impl-v2 sha256:[0-9a-f]{64}")
+GIT_BASIS_RE = re.compile(
+    V2_BASIS_RE.pattern + r"|"
+    r"HEAD[ \t]+(?:[0-9a-fA-F]{12}|unborn);[ \t]*"
+    r"(?:working-tree=(?:clean|dirty)|worktree-digest[ \t]+sha256:[0-9a-fA-F]{64})"
+)
+NON_GIT_BASES = {"no-git; working-tree=unknown", "no-git; worktree-digest=unknown"}
 STATUSES = {
     "intake",
     "clarified",
@@ -58,6 +74,14 @@ RSK_STATUSES = {"OPEN", "MITIGATED", "ACCEPTED", "CLOSED"}
 REQ_STATUSES = {"OPEN", "IMPLEMENTED", "VERIFIED", "DEFERRED"}
 VER_STATUSES = {"OPEN", "PASS", "FAIL", "SKIPPED"}
 REV_STATUSES = {"OPEN", "PASS", "FAIL"}
+RECORD_SECTIONS = {
+    "REQ": ("## 范围与验收", REQ_STATUSES),
+    "DEC": ("## 决策", DEC_STATUSES),
+    "RSK": ("## 风险", RSK_STATUSES),
+    "VER": ("## 验证", VER_STATUSES),
+    "REV": ("## 代码审查", REV_STATUSES),
+}
+REGRESSION_RESULTS = {"pending", "passed", "failed", "not-required"}
 HIGH_IMPACTS = {"Database", "MQ", "Security", "Concurrency", "Transaction", "Cross-service"}
 MEDIUM_IMPACTS = {"API", "Configuration", "Compatibility", "Deployment"}
 IMPACT_DIMENSIONS = (
@@ -233,12 +257,33 @@ def verification_basis(repo: Path) -> str:
     try:
         return module.snapshot(repo)
     except module.SnapshotError as exc:
-        probe = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
-        has_git_marker = any((parent / ".git").exists() or (parent / ".git").is_symlink() for parent in (repo, *repo.parents))
-        if (probe.returncode and not has_git_marker and not os.environ.get("GIT_DIR")
-                and "not a git repository" in probe.stderr.lower()):
-            return "no-git; worktree-digest=unknown"
-        raise DevWorkError(str(exc)) from exc
+        try:
+            probe = subprocess.run(["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
+                                   capture_output=True, text=True)
+        except OSError:
+            raise DevWorkError(f"Git snapshot unavailable: {exc}") from exc
+        if probe.returncode and "not a git repository" in probe.stderr.lower():
+            has_git_marker = any((parent / ".git").exists() or (parent / ".git").is_symlink()
+                                 for parent in (repo, *repo.parents))
+            if not has_git_marker and not os.environ.get("GIT_DIR"):
+                return "no-git; worktree-digest=unknown"
+            raise DevWorkError(f"Git snapshot unavailable: invalid Git metadata: {exc}") from exc
+        raise DevWorkError(f"Git snapshot unavailable: {exc}") from exc
+
+
+
+def has_git_basis(item: WorkItem) -> bool:
+    return any(
+        GIT_BASIS_RE.fullmatch(item.metadata.get(field, ""))
+        for field in ("code-basis", "verification-basis")
+    )
+
+
+def work_item_basis(repo: Path, item: WorkItem) -> str:
+    current = verification_basis(repo)
+    if current in NON_GIT_BASES and has_git_basis(item):
+        raise DevWorkError("Git metadata is missing for a Work Item with a Git basis")
+    return current
 
 
 def template_path() -> Path:
@@ -292,10 +337,15 @@ def sync_index(repo: Path) -> Path:
     return index
 
 
-def write_item_and_index(repo: Path, item: WorkItem, text: str) -> None:
-    """Precompute the index and restore the item if writing the index fails."""
+def write_item_and_index(repo: Path, item: WorkItem, text: str, updates: dict[str, str]) -> None:
+    """Verify the updated item and restore it if the index write fails."""
     scan = mask_fenced_blocks(text)
     updated = WorkItem(item.path, text, scan, parse_metadata(scan))
+    if updated.metadata != {**item.metadata, **updates}:
+        raise DevWorkError("metadata update did not produce the expected values")
+    errors = structural_errors(updated)
+    if errors:
+        raise DevWorkError("invalid updated Work Item: " + "; ".join(errors))
     items = [updated if candidate.path == item.path else candidate for candidate in discover_work_items(repo)]
     index = work_directory(repo) / "index.md"
     existing = index.read_text(encoding="utf-8") if index.exists() else None
@@ -391,20 +441,33 @@ def init_work_item(
 
 
 def section(text: str, heading: str) -> str:
-    match = re.search(rf"^{re.escape(heading)}\s*$", text, re.MULTILINE)
+    match = re.search(rf"^{re.escape(heading)}[ \t]*\r?$", text, re.MULTILINE)
     if not match:
         return ""
-    next_heading = re.search(r"^##\s+.+?$", text[match.end() :], re.MULTILINE)
-    end = match.end() + next_heading.start() if next_heading else len(text)
-    return text[match.end() : end]
+    next_heading = SECTION_RE.search(text, match.end())
+    return text[match.end() : next_heading.start() if next_heading else len(text)]
 
 
-def field_value(text: str, field: str) -> str:
-    match = re.search(rf"^-\s+\*\*{re.escape(field)}\*\*：\s*(.*?)\s*$", text, re.MULTILINE)
-    return match.group(1).strip() if match else ""
+def records(text: str, prefix: str) -> list[re.Match[str]]:
+    return [match for match in RECORD_RE.finditer(text) if match.group(2) == prefix]
 
 
-def has_placeholder(value: str) -> bool:
+
+def numeric_id_key(digits: str) -> tuple[int, str]:
+    number = digits.lstrip("0")
+    return len(number), number
+
+
+def field_value(text: str, field: str) -> str | None:
+    return next((match.group(2).strip() for match in FIELD_RE.finditer(text) if match.group(1) == field), None)
+
+
+def duplicate_fields(text: str) -> list[str]:
+    fields = [match.group(1) for match in FIELD_RE.finditer(text)]
+    return [f"duplicate field: {field}" for field in sorted(set(fields)) if fields.count(field) > 1]
+
+
+def has_placeholder(value: str | None) -> bool:
     return not value or "WORK_ITEM:REPLACE" in value or value in {"OPEN", "pending", "待确认"}
 
 
@@ -420,11 +483,9 @@ def structural_errors(item: WorkItem) -> list[str]:
     for key in required:
         if key not in item.metadata:
             errors.append(f"missing metadata: {key}")
-    title_match = re.search(r"^#\s+.+?\s*$", item.scan_text, re.MULTILINE)
-    if title_match and any(re.fullmatch(r"#\s+\S.*?\s*", line) for line in item.scan_text.splitlines()):
-        lines = item.scan_text.splitlines()
-        title_index = next(index for index, line in enumerate(lines) if re.fullmatch(r"#\s+\S.*?\s*", line))
-        following = lines[title_index + 1 :]
+    title_match = TITLE_RE.search(item.scan_text)
+    if title_match:
+        following = item.scan_text[title_match.end():].splitlines()
         while following and not following[0].strip():
             following.pop(0)
         observed: list[str] = []
@@ -433,13 +494,16 @@ def structural_errors(item: WorkItem) -> list[str]:
             if not match:
                 break
             observed.append(match.group(1))
-        allowed_orders = (required, required + ("verification-basis",))
-        if tuple(observed) not in allowed_orders:
+        expected = required + ("verification-basis",) if "verification-basis" in item.metadata else required
+        if tuple(observed) != expected:
             errors.append("metadata block must be contiguous immediately after the title")
     dates: dict[str, dt.date] = {}
     for key in ("created", "updated"):
         value = item.metadata.get(key, "")
+        if key not in item.metadata:
+            continue
         if not value:
+            errors.append(f"{key} cannot be empty")
             continue
         try:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
@@ -452,15 +516,19 @@ def structural_errors(item: WorkItem) -> list[str]:
             errors.append(f"{key} must use YYYY-MM-DD")
     if "created" in dates and "updated" in dates and dates["created"] > dates["updated"]:
         errors.append("created date cannot be later than updated date")
+    for field in ("code-basis", "verification-basis"):
+        if field not in item.metadata:
+            continue
+        value = item.metadata[field]
+        if (not GIT_BASIS_RE.fullmatch(value) and value not in NON_GIT_BASES
+                and not (field == "verification-basis" and value == "pending")):
+            errors.append(f"{field} has unsupported syntax or is empty")
     for heading in ("## 用户回归", "## 长期知识提炼", "## 发布与回滚", "## Bug Fix 闭环"):
-        fields = re.findall(r"^- \*\*(.+?)\*\*：", section(item.scan_text, heading), re.MULTILINE)
-        for field in set(fields):
-            if fields.count(field) > 1:
-                errors.append(f"duplicate field: {field}")
+        errors.extend(duplicate_fields(section(item.scan_text, heading)))
     if not item.metadata.get("work-title", "").strip():
         errors.append("work-title cannot be empty")
     work_id_match = WORK_ID_RE.fullmatch(item.work_id)
-    if item.work_id and not work_id_match:
+    if "work-id" in item.metadata and not work_id_match:
         errors.append(f"work-id must use {WORK_ID_FORMATS}")
     if work_id_match:
         try:
@@ -469,10 +537,9 @@ def structural_errors(item: WorkItem) -> list[str]:
             errors.append("work-id contains invalid date")
     if item.work_id and item.path.name != f"{item.work_id}.md":
         errors.append(f"filename does not match work-id {item.work_id!r}")
-    first_heading = re.search(r"^#\s+(.+?)\s*$", item.scan_text, re.MULTILINE)
-    if not first_heading:
+    if not title_match:
         errors.append("missing level-one title")
-    elif item.metadata.get("work-title") and first_heading.group(1) != item.metadata["work-title"]:
+    elif item.metadata.get("work-title") and title_match.group(1).strip() != item.metadata["work-title"]:
         errors.append("level-one title does not match work-title")
     feature_values = tuple(value.strip() for value in item.metadata.get("feature-ids", "").split(",") if value.strip())
     if len(feature_values) != len(set(feature_values)):
@@ -491,47 +558,49 @@ def structural_errors(item: WorkItem) -> list[str]:
         "## 实施记录", "## 验证", "## 代码审查", "## 发布与回滚", "## 用户回归", "## 长期知识提炼", "## Bug Fix 闭环",
     )
     for heading in required_headings:
-        count = len(re.findall(rf"^{re.escape(heading)}\s*$", item.scan_text, re.MULTILINE))
+        count = len(re.findall(rf"^{re.escape(heading)}[ \t]*\r?$", item.scan_text, re.MULTILINE))
         if count == 0:
             errors.append(f"missing heading: {heading}")
         elif count > 1:
             errors.append(f"duplicate heading: {heading}")
-    for prefix, allowed, heading in (
-        ("DEC", DEC_STATUSES, "## 决策"),
-        ("RSK", RSK_STATUSES, "## 风险"),
-        ("REQ", REQ_STATUSES, "## 范围与验收"),
-        ("VER", VER_STATUSES, "## 验证"),
-        ("REV", REV_STATUSES, "## 代码审查"),
-    ):
-        for block in re.finditer(rf"^### {prefix}-\d+.*?(?=^### {prefix}-|\Z)", section(item.scan_text, heading), re.MULTILINE | re.DOTALL):
-            fields = re.findall(r"^- \*\*(.+?)\*\*：", block.group(0), re.MULTILINE)
-            for field in set(fields):
-                if fields.count(field) > 1:
-                    errors.append(f"duplicate field: {field}")
+    for prefix, (heading, allowed) in RECORD_SECTIONS.items():
+        content = section(item.scan_text, heading)
+        blocks = {match.start(): match for match in records(content, prefix)}
+        seen = set()
+        for title in RECORD_HEADING_RE.finditer(content):
+            block = blocks.get(title.start())
+            if block is None:
+                errors.append(f"invalid or misplaced {prefix} record heading: {title.group(0)}")
+                continue
+            record_id = block.group(1)
+            if record_id in seen:
+                errors.append(f"duplicate {prefix} ID: {record_id}")
+            seen.add(record_id)
+            errors.extend(duplicate_fields(block.group(0)))
             status = field_value(block.group(0), "状态")
             if status not in allowed:
-                errors.append(f"unsupported {prefix} status: {status}")
-        ids = re.findall(rf"^### ({prefix}-\d+)\b", section(item.scan_text, heading), re.MULTILINE)
-        for record_id in sorted({value for value in ids if ids.count(value) > 1}):
-            errors.append(f"duplicate {prefix} ID: {record_id}")
+                errors.append(f"unsupported {prefix} status in {record_id}: {status or '(empty or missing)'}")
+    current_section = None
+    record_sections = {heading for heading, _ in RECORD_SECTIONS.values()}
+    for match in re.finditer(f"{SECTION_RE.pattern}|{RECORD_HEADING_RE.pattern}", item.scan_text, re.MULTILINE):
+        title = match.group(0).rstrip()
+        if title.startswith(("## ", "##\t")):
+            current_section = title
+        elif current_section not in record_sections:
+            errors.append(f"misplaced record heading: {title}")
     return errors
 
 
 def canonical_feature_validation_errors(
-    repo: Path, feature_ids: tuple[str, ...], validator: str | Path | None
+    repo: Path, feature_ids: tuple[str, ...], validator: str | Path | None, *, basis: str | None = None
 ) -> list[str]:
     validator_path = Path(validator).expanduser().resolve() if validator else (
         Path(__file__).resolve().parents[2] / "manage-feature-docs" / "scripts" / "feature_docs.py"
     )
     if not validator_path.exists():
         return [f"canonical Feature Docs validator not found: {validator_path}"]
-    git_check = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    mode = "fresh" if git_check.stdout.strip() == "true" else "structural"
+    current = basis if basis is not None else verification_basis(repo)
+    mode = "structural" if current in NON_GIT_BASES else "fresh"
     errors: list[str] = []
     for feature_id in feature_ids:
         result = subprocess.run(
@@ -549,6 +618,42 @@ def canonical_feature_validation_errors(
     return errors
 
 
+def deferred_work_errors(repo: Path, source: str, requirement: str, follow_up: str) -> list[str]:
+    path = work_directory(repo) / f"{follow_up}.md"
+    label = f"deferred requirement {source} follow-up work {follow_up}"
+    if not path.exists():
+        return [f"deferred requirement {source} references missing follow-up work {follow_up}"]
+    item = read_work_item(path)
+    if item.work_id != follow_up or structural_errors(item):
+        return [f"{label} is not a valid Work Item"]
+    status = item.metadata["work-status"]
+    if status == "cancelled":
+        return [f"{label} is cancelled"]
+    matches = [
+        match for match in records(section(item.scan_text, "## 范围与验收"), "REQ")
+        if field_value(match.group(0), "来源需求") == source
+    ]
+    if len(matches) != 1 or field_value(matches[0].group(0), "需求") != requirement:
+        return [f"{label} must carry source {source} and its requirement text"]
+    if status == "closed":
+        match = matches[0]
+        body = match.group(0)
+        basis = item.metadata.get("verification-basis", "")
+        git_required = has_git_basis(item)
+        verifies_git = V2_BASIS_RE.fullmatch(basis) is not None
+        verified = any(
+            field_value(check.group(0), "关联需求") == match.group(1)
+            and field_value(check.group(0), "状态") == "PASS"
+            and not has_placeholder(field_value(check.group(0), "证据"))
+            and (not git_required or (verifies_git and field_value(check.group(0), "证据基线") == basis))
+            for check in records(section(item.scan_text, "## 验证"), "VER")
+        )
+        if (field_value(body, "状态") != "VERIFIED" or not verified or
+                any(has_placeholder(field_value(body, field)) for field in ("验收标准", "实现证据", "验证证据"))):
+            return [f"{label} lacks completed evidence for the source requirement"]
+    return []
+
+
 def gate_errors(
     item: WorkItem,
     target: str,
@@ -556,24 +661,35 @@ def gate_errors(
     feature_validator: str | Path | None = None,
 ) -> list[str]:
     errors = structural_errors(item)
+    if errors:
+        return errors
     decisions = section(item.scan_text, "## 决策")
-    requirements = section(item.scan_text, "## 范围与验收")
     impacts = section(item.scan_text, "## 变更影响")
     plan = section(item.scan_text, "## 实施计划")
     verification = section(item.scan_text, "## 验证")
-    review = section(item.scan_text, "## 代码审查")
     release = section(item.scan_text, "## 发布与回滚")
     regression = section(item.scan_text, "## 用户回归")
     knowledge = section(item.scan_text, "## 长期知识提炼")
     bugfix = section(item.scan_text, "## Bug Fix 闭环")
     risk = item.metadata.get("risk-level", "")
-    requirement_blocks = list(re.finditer(r"^### REQ-\d+.*?(?=^### REQ-|\Z)", requirements, re.MULTILINE | re.DOTALL))
-    verification_blocks = list(re.finditer(r"^### VER-\d+.*?(?=^### VER-|\Z)", verification, re.MULTILINE | re.DOTALL))
-    risk_blocks = list(re.finditer(r"^### RSK-\d+.*?(?=^### RSK-|\Z)", section(item.scan_text, "## 风险"), re.MULTILINE | re.DOTALL))
+    requirement_blocks = records(section(item.scan_text, "## 范围与验收"), "REQ")
+    verification_blocks = records(verification, "VER")
+    risk_blocks = records(section(item.scan_text, "## 风险"), "RSK")
+    decision_blocks = records(decisions, "DEC")
+    decision_requirements = {}
 
     if target in {"clarified", "planned", "implementing", "verifying", "handoff-ready", "closed"}:
-        if re.search(r"^-\s+\*\*状态\*\*：\s*BLOCKER\s*$", decisions, re.MULTILINE):
-            errors.append("BLOCKER decision remains")
+        requirement_ids = {match.group(1) for match in requirement_blocks}
+        for decision in decision_blocks:
+            body = decision.group(0)
+            if field_value(body, "状态") == "BLOCKER":
+                errors.append("BLOCKER decision remains")
+            linked = field_value(body, "关联需求")
+            if linked:
+                ids = [value.strip() for value in linked.split(",")]
+                decision_requirements[decision.group(1)] = ids
+                if len(ids) != len(set(ids)) or not set(ids) <= requirement_ids:
+                    errors.append(f"decision {decision.group(1)} has invalid requirement links: {linked}")
 
     if target in {"planned", "implementing", "verifying", "handoff-ready", "closed"}:
         if not requirement_blocks:
@@ -584,7 +700,7 @@ def gate_errors(
                 if has_placeholder(field_value(match.group(0), field)):
                     errors.append(f"{title} requires {field}")
         for dimension in IMPACT_DIMENSIONS:
-            matches = re.findall(rf"^\|\s*{re.escape(dimension)}\s*\|\s*(.*?)\s*\|\r?$", impacts, re.MULTILINE)
+            matches = re.findall(rf"^\|[ \t]*{re.escape(dimension)}[ \t]*\|[ \t]*([^\r\n]*?)[ \t]*\|[ \t]*\r?$", impacts, re.MULTILINE)
             if len(matches) != 1:
                 errors.append(f"impact {dimension} must appear exactly once")
                 continue
@@ -595,7 +711,7 @@ def gate_errors(
                 minimum = "high" if dimension in HIGH_IMPACTS else "medium" if dimension in MEDIUM_IMPACTS else "low"
                 if RISK_RANK.get(risk, 0) < RISK_RANK[minimum]:
                     errors.append(f"impact {dimension} requires minimum risk {minimum}")
-        for match in re.finditer(r"^### DEC-\d+.*?(?=^### DEC-|\Z)", decisions, re.MULTILINE | re.DOTALL):
+        for match in decision_blocks:
             body = match.group(0)
             if field_value(body, "状态") == "OPEN" and has_placeholder(field_value(body, "确认路径")):
                 errors.append(f"open decision lacks confirmation path: {match.group(0).splitlines()[0]}")
@@ -620,7 +736,6 @@ def gate_errors(
                 errors.append(f"requirement {match.group(0).splitlines()[0]} is not implemented")
 
     if target in {"handoff-ready", "closed"}:
-        decision_blocks = list(re.finditer(r"^### DEC-\d+.*?(?=^### DEC-|\Z)", decisions, re.MULTILINE | re.DOTALL))
         for match in decision_blocks:
             body = match.group(0)
             status = field_value(body, "状态")
@@ -633,21 +748,14 @@ def gate_errors(
             for field in required_fields:
                 if has_placeholder(field_value(body, field)):
                     errors.append(f"decision {match.group(0).splitlines()[0]} requires {field} for status {status}")
-        decision_statuses = {
-            re.match(r"^### (DEC-\d+)\b", match.group(0), re.MULTILINE).group(1): field_value(match.group(0), "状态")
-            for match in re.finditer(r"^### DEC-\d+.*?(?=^### DEC-|\Z)", decisions, re.MULTILINE | re.DOTALL)
-        }
+        decision_bodies = {match.group(1): match.group(0) for match in decision_blocks}
         recorded_basis = item.metadata.get("verification-basis", "")
-        current_basis = verification_basis(repo) if repo is not None else ""
-        if repo is not None and current_basis.startswith("impl-v2 "):
-            if not re.fullmatch(r"impl-v2 sha256:[0-9a-f]{64}", recorded_basis):
+        current_basis = work_item_basis(repo, item) if repo is not None else ""
+        if current_basis.startswith("impl-v2 "):
+            if not V2_BASIS_RE.fullmatch(recorded_basis):
                 errors.append("verification basis is missing")
             elif recorded_basis != current_basis:
                 errors.append("verification basis does not match current implementation")
-        requirement_ids = {
-            re.match(r"^### (REQ-\d+)\b", match.group(0), re.MULTILINE).group(1)
-            for match in requirement_blocks
-        }
         for match in verification_blocks:
             linked = field_value(match.group(0), "关联需求")
             if not linked or linked not in requirement_ids:
@@ -659,7 +767,7 @@ def gate_errors(
                 errors.append(f"verification {match.group(0).splitlines()[0]} requires evidence for status {status}")
         for match in requirement_blocks:
             body = match.group(0)
-            req_id = re.search(r"REQ-\d+", match.group(0)).group(0)
+            req_id = match.group(1)
             status = field_value(body, "状态")
             if status not in {"VERIFIED", "DEFERRED"}:
                 errors.append(f"requirement {match.group(0).splitlines()[0]} lacks verification")
@@ -668,37 +776,34 @@ def gate_errors(
             if status == "VERIFIED" and not any(field_value(block.group(0), "关联需求") == req_id and field_value(block.group(0), "状态") == "PASS" for block in verification_blocks):
                 errors.append(f"requirement {req_id} requires a PASS VER")
             if status == "DEFERRED":
-                basis = field_value(body, "延期依据")
-                follow_up = field_value(body, "后续工作")
-                if not re.fullmatch(r"DEC-\d+", basis) or not WORK_ID_RE.fullmatch(follow_up):
+                basis = field_value(body, "延期依据") or ""
+                follow_up = field_value(body, "后续工作") or ""
+                if not re.fullmatch(r"DEC-[0-9]+", basis) or not WORK_ID_RE.fullmatch(follow_up):
                     errors.append(f"deferred requirement {req_id} needs DEC approval and follow-up WORK")
                 else:
-                    decision_ids = {
-                        re.match(r"^### (DEC-\d+)\b", match.group(0), re.MULTILINE).group(1)
-                        for match in re.finditer(r"^### DEC-\d+.*?(?=^### DEC-|\Z)", decisions, re.MULTILINE | re.DOTALL)
-                    }
-                    if basis not in decision_ids:
+                    decision = decision_bodies.get(basis)
+                    if decision is None:
                         errors.append(f"deferred requirement {req_id} references unknown decision {basis}")
-                    elif decision_statuses.get(basis) not in {"RESOLVED", "DEFERRED"}:
+                    elif field_value(decision, "状态") not in {"RESOLVED", "DEFERRED"}:
                         errors.append(f"deferred requirement {req_id} decision {basis} must be resolved")
-                    if repo is not None:
-                        follow_up_path = work_directory(repo) / f"{follow_up}.md"
-                        if not follow_up_path.exists():
-                            errors.append(f"deferred requirement {req_id} references missing follow-up work {follow_up}")
-                        else:
-                            follow_up_item = read_work_item(follow_up_path)
-                            follow_up_errors = structural_errors(follow_up_item)
-                            if follow_up_item.work_id != follow_up or follow_up_errors:
-                                errors.append(f"deferred requirement {req_id} follow-up work {follow_up} is not a valid Work Item")
+                    else:
+                        if basis in decision_requirements and req_id not in decision_requirements[basis]:
+                            errors.append(f"deferred decision {basis} does not cover {req_id}")
+                        if any(has_placeholder(field_value(decision, field)) for field in ("决定", "证据")):
+                            errors.append(f"deferred decision {basis} requires approved scope and evidence")
                     if follow_up == item.work_id:
                         errors.append(f"deferred requirement {req_id} cannot follow up with itself")
+                    elif repo is not None:
+                        errors.extend(deferred_work_errors(
+                            repo, f"{item.work_id}/{req_id}", field_value(body, "需求") or "", follow_up
+                        ))
         if "WORK_ITEM:REPLACE" in verification:
             errors.append("verification evidence is incomplete")
-        for match in re.finditer(r"^### VER-\d+.*?(?=^### VER-|\Z)", verification, re.MULTILINE | re.DOTALL):
+        for match in verification_blocks:
             status = field_value(match.group(0), "状态")
             if status != "PASS":
                 errors.append(f"verification {match.group(0).splitlines()[0]} must PASS")
-        review_blocks = list(re.finditer(r"^### REV-(\d+).*?(?=^### REV-|\Z)", review, re.MULTILINE | re.DOTALL))
+        review_blocks = records(section(item.scan_text, "## 代码审查"), "REV")
         for match in review_blocks:
             status = field_value(match.group(0), "状态")
             if status == "PASS" and current_basis.startswith("impl-v2 ") and field_value(match.group(0), "证据基线") != recorded_basis:
@@ -708,7 +813,7 @@ def gate_errors(
                     if has_placeholder(field_value(match.group(0), field)):
                         errors.append(f"review {match.group(0).splitlines()[0]} requires {field} for status {status}")
         if risk in {"medium", "high"} and review_blocks:
-            latest_review = max(review_blocks, key=lambda match: int(re.match(r"^### REV-(\d+)", match.group(0)).group(1)))
+            latest_review = max(review_blocks, key=lambda match: numeric_id_key(match.group(3)))
             if field_value(latest_review.group(0), "状态") != "PASS":
                 errors.append("latest review must pass for medium or high risk")
         elif risk in {"medium", "high"}:
@@ -736,31 +841,37 @@ def gate_errors(
                 errors.append(f"user regression handoff lacks {field}")
         if UNRESOLVED_RE.search(regression):
             errors.append("user regression handoff contains unresolved language")
-        if field_value(regression, "是否需要用户回归") not in {"是", "否"}:
+        needed = field_value(regression, "是否需要用户回归")
+        result = field_value(regression, "用户回归结果")
+        if needed not in {"是", "否"}:
             errors.append("user regression decision must be 是 or 否")
+        if result not in REGRESSION_RESULTS:
+            errors.append("user regression result must be pending, passed, failed, or not-required")
+        elif (needed == "是" and result == "not-required") or (needed == "否" and result in {"passed", "failed"}):
+            errors.append("user regression result conflicts with the handoff decision")
         if item.metadata.get("work-type") == "bugfix":
             for field in ("症状", "复现", "根因", "失败机制", "修复", "回归保护"):
-                if has_placeholder(field_value(bugfix, field)) or field_value(bugfix, field).startswith("不适用"):
+                if has_placeholder(field_value(bugfix, field)) or (field_value(bugfix, field) or "").startswith("不适用"):
                     errors.append(f"bugfix requires {field}")
 
     if target == "closed":
         needed = field_value(regression, "是否需要用户回归")
         result = field_value(regression, "用户回归结果")
-        if needed not in {"是", "否"}:
-            errors.append("user regression decision must be 是 or 否")
         if needed == "是" and result != "passed":
             errors.append("user regression must pass before close")
         if needed == "否" and result != "not-required":
             errors.append("no-regression work must record result not-required")
         if has_placeholder(field_value(knowledge, "Feature Docs")):
             errors.append("closure requires Feature Docs evidence")
+        if has_placeholder(field_value(knowledge, "提炼结果")):
+            errors.append("closure requires 提炼结果")
         if repo is not None:
             feature_ids = tuple(value.strip() for value in item.metadata.get("feature-ids", "").split(",") if value.strip())
-            documented_features = tuple(value.strip() for value in field_value(knowledge, "Feature Docs").split(",") if value.strip())
+            documented_features = tuple(value.strip() for value in (field_value(knowledge, "Feature Docs") or "").split(",") if value.strip())
             if feature_ids and documented_features != feature_ids:
                 errors.append("Feature Docs evidence must list feature-ids in the same order")
             if feature_ids:
-                errors.extend(canonical_feature_validation_errors(repo, feature_ids, feature_validator))
+                errors.extend(canonical_feature_validation_errors(repo, feature_ids, feature_validator, basis=current_basis))
     return errors
 
 
@@ -776,52 +887,76 @@ def find_work_item(repo: Path, work_id: str) -> WorkItem:
     raise DevWorkError(f"work item not found: {work_id}")
 
 
-def substitute_unfenced(text: str, pattern: str, replacement, count: int = 0, flags: int = 0) -> str:
-    matches = list(re.finditer(pattern, mask_fenced_blocks(text), flags))
-    if count:
-        matches = matches[:count]
+def update_metadata(text: str, updates: dict[str, str]) -> str:
+    matches = [match for match in METADATA_RE.finditer(mask_fenced_blocks(text)) if match.group(1) in updates]
+    if sorted(match.group(1) for match in matches) != sorted(updates):
+        raise DevWorkError("each updated metadata field must occur exactly once")
     for match in reversed(matches):
-        value = replacement(match) if callable(replacement) else match.expand(replacement)
-        text = text[:match.start()] + value + text[match.end():]
+        text = text[:match.start(2)] + updates[match.group(1)] + text[match.end(2):]
+    return text
+
+
+def reset_fields(text: str, replacements: dict[tuple[str, str], str], empty_baseline: bool = False) -> str:
+    for match in reversed(list(FIELD_RE.finditer(mask_fenced_blocks(text)))):
+        field, raw_value = match.groups()
+        replacement = replacements.get((field, raw_value.strip()))
+        if empty_baseline and field == "证据基线":
+            replacement = "pending"
+        if replacement is not None:
+            text = text[:match.start(2)] + replacement + text[match.end(2):]
     return text
 
 
 def invalidate_evidence(text: str) -> str:
-    scan = mask_fenced_blocks(text)
-    records = list(re.finditer(r"^### (?:VER|REV)-\d+[^\r\n]*(?:\r?\n|$).*?(?=^### |^## |\Z)", scan, re.MULTILINE | re.DOTALL))
+    records = list(RECORD_RE.finditer(mask_fenced_blocks(text)))
     for record in reversed(records):
-        block = text[record.start():record.end()]
-        block = substitute_unfenced(block, r"(^- \*\*状态\*\*：[ \t]*)PASS(?=[ \t]*\r?$)", r"\g<1>OPEN", flags=re.MULTILINE)
-        block = substitute_unfenced(block, r"(^- \*\*证据基线\*\*：)[^\r\n]*", r"\g<1>pending", flags=re.MULTILINE)
-        text = text[:record.start()] + block + text[record.end():]
-    regression = re.search(r"^## 用户回归[ \t]*\r?$.*?(?=^## |\Z)", mask_fenced_blocks(text), re.MULTILINE | re.DOTALL)
+        if record.group(2) in {"VER", "REV"}:
+            block = reset_fields(text[record.start():record.end()], {("状态", "PASS"): "OPEN"}, empty_baseline=True)
+            text = text[:record.start()] + block + text[record.end():]
+    scan = mask_fenced_blocks(text)
+    regression = re.search(r"^## 用户回归[ \t]*(?=\r?$)", scan, re.MULTILINE)
     if regression:
-        block = text[regression.start():regression.end()]
-        block = substitute_unfenced(block, r"(^- \*\*用户回归结果\*\*：[ \t]*)passed(?=[ \t]*\r?$)", r"\g<1>pending", flags=re.MULTILINE)
-        text = text[:regression.start()] + block + text[regression.end():]
+        following = SECTION_RE.search(scan, regression.end())
+        end = following.start() if following else len(scan)
+        block = reset_fields(text[regression.end():end], {
+            ("用户回归结果", "passed"): "pending",
+            ("用户回归结果", "failed"): "pending",
+            ("用户回归结果", "not-required"): "pending",
+        })
+        text = text[:regression.end()] + block + text[end:]
     return text
 
 
 def migrate_work_item(repo: Path, work_id: str) -> None:
     item = find_work_item(repo, work_id)
+    errors = structural_errors(item)
+    if errors:
+        raise DevWorkError("invalid Work Item: " + "; ".join(errors))
     if item.metadata.get("work-status") != "implementing":
         raise DevWorkError("migration requires implementing status")
+    work_item_basis(repo, item)
     text = item.text
-    if "verification-basis" not in item.metadata:
-        text = substitute_unfenced(text, r"^(<!-- code-basis:[^\r\n]*?-->)[ \t]*(?=\r?$)", lambda m: m.group(0) + ("\r\n" if "\r\n" in text else "\n") + "<!-- verification-basis: pending -->", count=1, flags=re.MULTILINE)
-    scan = mask_fenced_blocks(text)
-    records = list(re.finditer(r"^### (?:VER|REV)-\d+[^\r\n]*(?:\r?\n|$).*?(?=^### |^## |\Z)", scan, re.MULTILINE | re.DOTALL))
-    for match in reversed(records):
-        if not re.search(r"^- \*\*证据基线\*\*：", match.group(0), re.MULTILINE):
-            newline = "\r\n" if "\r\n" in text else "\n"
+    prior = item.metadata.get("verification-basis")
+    updates = {}
+    if prior is None:
+        code_basis = next(match for match in METADATA_RE.finditer(item.scan_text) if match.group(1) == "code-basis")
+        pos = code_basis.end()
+        newline = "\r\n" if text.startswith("\r\n", pos) else "\n"
+        text = text[:pos] + newline + "<!-- verification-basis: pending -->" + text[pos:]
+        updates["verification-basis"] = "pending"
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for match in reversed(list(RECORD_RE.finditer(mask_fenced_blocks(text)))):
+        if match.group(2) in {"VER", "REV"} and field_value(match.group(0), "证据基线") is None:
             pos = match.end()
             prefix = "" if pos == 0 or text[pos - 1] in "\r\n" else newline
             text = text[:pos] + prefix + "- **证据基线**：pending" + newline + text[pos:]
-    if text != item.text or not item.metadata.get("verification-basis", "").startswith("impl-v2 sha256:"):
+    if text != item.text or not GIT_BASIS_RE.fullmatch(prior or ""):
         text = invalidate_evidence(text)
-        text = substitute_unfenced(text, r"^(<!-- verification-basis:\s*).*?(\s*-->)", r"\g<1>pending\g<2>", count=1, flags=re.MULTILINE)
+        if prior in NON_GIT_BASES:
+            updates["verification-basis"] = "pending"
+            text = update_metadata(text, updates)
     if text != item.text:
-        write_item_and_index(repo, item, text)
+        write_item_and_index(repo, item, text, updates)
 
 
 def transition_work_item(
@@ -838,23 +973,30 @@ def transition_work_item(
     errors.extend(gate_errors(item, target, root, feature_validator))
     if errors:
         return errors
-    text = substitute_unfenced(item.text, r"^(<!-- work-status:\s*)(.*?)(\s*-->)", rf"\g<1>{target}\g<3>", count=1, flags=re.MULTILINE)
-    text = substitute_unfenced(text, r"^(<!-- updated:\s*)(.*?)(\s*-->)", rf"\g<1>{dt.date.today().isoformat()}\g<3>", count=1, flags=re.MULTILINE)
+    text = item.text
+    updates = {"work-status": target, "updated": dt.date.today().isoformat()}
     if target == "verifying":
         if "verification-basis" not in item.metadata:
             return ["legacy work item requires migration before verification"]
-        new_basis = verification_basis(root)
-        if item.metadata.get("verification-basis") not in (None, "", "pending", new_basis):
+        updates["verification-basis"] = work_item_basis(root, item)
+        # Re-entry can follow a requirements-only change with the same snapshot.
+        if item.metadata["verification-basis"] != "pending":
             text = invalidate_evidence(text)
-        text = substitute_unfenced(text, r"^(<!-- verification-basis:\s*)(.*?)(\s*-->)", rf"\g<1>{new_basis}\g<3>", count=1, flags=re.MULTILINE)
-    write_item_and_index(root, item, text)
+    text = update_metadata(text, updates)
+    write_item_and_index(root, item, text, updates)
     return []
 
 
-def validate_work_item(repo: str | Path, work_id: str, gate: str | None = None) -> list[str]:
+def validate_work_item(
+    repo: str | Path, work_id: str, gate: str | None = None, feature_validator: str | Path | None = None
+) -> list[str]:
     root = ensure_repo(repo)
     item = find_work_item(root, work_id)
-    errors = gate_errors(item, gate, root) if gate else structural_errors(item)
+    errors = gate_errors(item, gate, root, feature_validator) if gate else structural_errors(item)
+    if not errors and gate == "verifying":
+        if "verification-basis" not in item.metadata:
+            return ["legacy work item requires migration before verification"]
+        work_item_basis(root, item)
     if not gate:
         errors.extend(work_index_errors(root))
     return errors
@@ -877,6 +1019,7 @@ def parser() -> argparse.ArgumentParser:
     validate.add_argument("--repo", required=True)
     validate.add_argument("--id", required=True)
     validate.add_argument("--gate", choices=sorted(STATUSES))
+    validate.add_argument("--feature-validator", help="path to manage-feature-docs/scripts/feature_docs.py")
     transition = sub.add_parser("transition")
     transition.add_argument("--repo", required=True)
     transition.add_argument("--id", required=True)
@@ -922,7 +1065,7 @@ def main() -> int:
         errors = (
             transition_work_item(root, args.id, target, getattr(args, "feature_validator", None))
             if target
-            else validate_work_item(root, args.id, args.gate)
+            else validate_work_item(root, args.id, args.gate, args.feature_validator)
         )
         if errors:
             for error in errors:

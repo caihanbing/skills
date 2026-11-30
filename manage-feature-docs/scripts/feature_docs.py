@@ -23,9 +23,11 @@ from implementation_snapshot import snapshot, SnapshotError
 
 FEATURE_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 METADATA_RE = re.compile(
-    r"^<!--\s*(feature-id|feature-title|feature-aliases|feature-status|feature-summary|last-verified|code-basis):\s*(.*?)\s*-->$",
+    r"^<!--[ \t]*(feature-id|feature-title|feature-aliases|feature-status|feature-summary|last-verified|code-basis):[ \t]*([^\r\n]*?)[ \t]*-->[ \t]*\r?$",
     re.MULTILINE,
 )
+FIELD_RE = re.compile(r"^-[ \t]+\*\*([^\r\n]+?)\*\*：[ \t]*([^\r\n]*)", re.MULTILINE)
+SUBHEADING_RE = re.compile(r"^###[ \t]+\S[^\r\n]*\r?$", re.MULTILINE)
 MARKDOWN_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 INDEX_START = "<!-- manage-feature-docs:index:start -->"
 INDEX_END = "<!-- manage-feature-docs:index:end -->"
@@ -450,6 +452,20 @@ def unresolved_regression_phrase(text: str) -> str | None:
     return english_match.group(0) if english_match else None
 
 
+def field_matches(text: str) -> dict[str, list[re.Match[str]]]:
+    fields: dict[str, list[re.Match[str]]] = {}
+    for match in FIELD_RE.finditer(text):
+        fields.setdefault(match.group(1), []).append(match)
+    return fields
+
+
+def required_field(fields: dict[str, list[re.Match[str]]], name: str) -> re.Match[str] | None:
+    matches = fields.get(name, [])
+    if len(matches) == 1 and matches[0].group(2).strip():
+        return matches[0]
+    return None
+
+
 def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
     errors: list[str] = []
     metadata = document.metadata
@@ -490,15 +506,15 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
     for key, value in metadata.items():
         if "|" in value or "\n" in value or "\r" in value:
             errors.append(f"metadata {key} must be a safe single-line value")
-    first_heading = re.search(r"^#\s+(.+?)\s*$", document.scan_text, re.MULTILINE)
+    first_heading = re.search(r"^#[ \t]+(?=[^\r\n]*\S)([^\r\n]+)", document.scan_text, re.MULTILINE)
     if not first_heading:
         errors.append("missing level-one title")
-    elif metadata.get("feature-title") and first_heading.group(1) != metadata["feature-title"]:
+    elif metadata.get("feature-title") and first_heading.group(1).strip() != metadata["feature-title"]:
         errors.append("level-one title does not match feature-title")
     else:
         lines = document.scan_text.splitlines()
         heading_line = next(
-            (index for index, line in enumerate(lines) if re.fullmatch(r"#\s+.+?", line)),
+            (index for index, line in enumerate(lines) if re.fullmatch(r"#[ \t]+(?=[^\r\n]*\S)[^\r\n]+", line)),
             -1,
         )
         following = lines[heading_line + 1 :]
@@ -515,7 +531,7 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
             errors.append("metadata block must be contiguous immediately after the title")
     heading_counts: dict[str, int] = {}
     for heading in REQUIRED_HEADINGS:
-        count = len(re.findall(rf"^{re.escape(heading)}\s*$", document.scan_text, re.MULTILINE))
+        count = len(re.findall(rf"^{re.escape(heading)}[ \t]*\r?$", document.scan_text, re.MULTILINE))
         heading_counts[heading] = count
         if count == 0:
             errors.append(f"missing heading: {heading}")
@@ -523,7 +539,7 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
             errors.append(f"duplicate heading: {heading}")
     document_headings = tuple(
         match.group(0).strip()
-        for match in re.finditer(r"^##\s+.+?\s*$", document.scan_text, re.MULTILINE)
+        for match in re.finditer(r"^##[ \t]+\S[^\r\n]*\r?$", document.scan_text, re.MULTILINE)
     )
     unexpected_headings = [heading for heading in document_headings if heading not in REQUIRED_HEADINGS]
     for heading in unexpected_headings:
@@ -532,7 +548,7 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
         if document_headings != REQUIRED_HEADINGS:
             errors.append("required level-two headings are out of order")
 
-    section_matches = list(re.finditer(r"^##\s+.+?\s*$", document.scan_text, re.MULTILINE))
+    section_matches = list(re.finditer(r"^##[ \t]+\S[^\r\n]*\r?$", document.scan_text, re.MULTILINE))
     sections: dict[str, str] = {}
     for index, match in enumerate(section_matches):
         end = section_matches[index + 1].start() if index + 1 < len(section_matches) else len(document.scan_text)
@@ -547,7 +563,7 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
         content = sections.get(section_heading, "")
         matches_by_subheading: list[tuple[str, re.Match[str]]] = []
         for subheading in required_subheadings:
-            matches = list(re.finditer(rf"^{re.escape(subheading)}\s*$", content, re.MULTILINE))
+            matches = list(re.finditer(rf"^{re.escape(subheading)}[ \t]*\r?$", content, re.MULTILINE))
             if len(matches) != 1:
                 errors.append(f"{section_heading} must contain exactly one {subheading}")
             else:
@@ -569,7 +585,7 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
 
     for section_heading, fields in STRUCTURED_SECTION_FIELDS.items():
         content = sections.get(section_heading, "")
-        entries = list(re.finditer(r"^###\s+.+?\s*$", content, re.MULTILINE))
+        entries = list(SUBHEADING_RE.finditer(content))
         if not entries:
             visible = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL).strip()
             if visible and not visible.startswith("不适用："):
@@ -578,53 +594,37 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
         for index, entry in enumerate(entries):
             end = entries[index + 1].start() if index + 1 < len(entries) else len(content)
             body = content[entry.end() : end]
+            observed = field_matches(body)
             for field in fields:
-                count = len(re.findall(rf"^-\s+\*\*{field}\*\*：\s*\S", body, re.MULTILINE))
-                if count != 1:
+                if required_field(observed, field) is None:
                     title = entry.group(0).strip()
                     errors.append(f"structured entry {title!r} must contain one non-empty **{field}** field")
 
     test_content = sections.get("## 测试与验证", "")
-    regression_heading = re.search(r"^### 用户回归准备\s*$", test_content, re.MULTILINE)
+    regression_heading = re.search(r"^### 用户回归准备[ \t]*\r?$", test_content, re.MULTILINE)
     if regression_heading:
-        next_heading = re.search(r"^###\s+.+?\s*$", test_content[regression_heading.end() :], re.MULTILINE)
+        next_heading = SUBHEADING_RE.search(test_content, regression_heading.end())
         regression_end = (
-            regression_heading.end() + next_heading.start()
+            next_heading.start()
             if next_heading
             else len(test_content)
         )
         regression_body = test_content[regression_heading.end() : regression_end]
-        observed_fields = re.findall(
-            r"^-\s+\*\*(.+?)\*\*：",
-            regression_body,
-            re.MULTILINE,
-        )
+        observed_fields = field_matches(regression_body)
         for field in observed_fields:
             if field not in USER_REGRESSION_FIELDS:
                 errors.append(f"user regression preparation contains unexpected field: **{field}**")
-        field_matches: list[re.Match[str]] = []
+        positions = []
         for field in USER_REGRESSION_FIELDS:
-            matches = list(
-                re.finditer(
-                    rf"^-\s+\*\*{re.escape(field)}\*\*：\s*\S",
-                    regression_body,
-                    re.MULTILINE,
-                )
-            )
-            if len(matches) != 1:
+            match = required_field(observed_fields, field)
+            if match is None:
                 errors.append(f"user regression preparation must contain one non-empty **{field}** field")
             else:
-                field_matches.append(matches[0])
-        if len(field_matches) == len(USER_REGRESSION_FIELDS):
-            positions = [match.start() for match in field_matches]
-            if positions != sorted(positions):
-                errors.append("user regression preparation fields are out of order")
-        required_match = re.search(
-            r"^-\s+\*\*是否需要用户回归\*\*：\s*(\S.*?)\s*$",
-            regression_body,
-            re.MULTILINE,
-        )
-        if required_match and required_match.group(1) not in {"是", "否"}:
+                positions.append(match.start())
+        if len(positions) == len(USER_REGRESSION_FIELDS) and positions != sorted(positions):
+            errors.append("user regression preparation fields are out of order")
+        required_match = required_field(observed_fields, "是否需要用户回归")
+        if required_match and required_match.group(2).strip() not in {"是", "否"}:
             errors.append("**是否需要用户回归** must be exactly 是 or 否")
         unresolved = unresolved_regression_phrase(regression_body)
         if unresolved:
@@ -633,34 +633,37 @@ def validate_document(document: FeatureDocument, repo: Path) -> list[str]:
             )
 
     change_content = sections.get("## 变更记录", "")
-    change_entries = list(
-        re.finditer(r"^###\s+(\d{4}-\d{2}-\d{2})\s+—\s+.+?\s*$", change_content, re.MULTILINE)
-    )
+    change_entries = list(SUBHEADING_RE.finditer(change_content))
+    change_title = re.compile(r"###[ \t]+(\d{4}-\d{2}-\d{2})[ \t]+—[ \t]+\S[^\r\n]*")
     if not change_entries:
         errors.append("change history must contain a '### YYYY-MM-DD — summary' entry")
     change_dates: list[dt.date] = []
     completed_change_dates: list[dt.date] = []
     for index, entry in enumerate(change_entries):
+        title = change_title.fullmatch(entry.group(0).rstrip())
+        if title is None:
+            errors.append(f"invalid change-history heading: {entry.group(0).rstrip()}")
+            continue
+        date = title.group(1)
         parsed_change_date: dt.date | None = None
         try:
-            parsed_change_date = dt.date.fromisoformat(entry.group(1))
+            parsed_change_date = dt.date.fromisoformat(date)
             change_dates.append(parsed_change_date)
             if parsed_change_date > dt.date.today():
-                errors.append(f"change-history date cannot be in the future: {entry.group(1)}")
+                errors.append(f"change-history date cannot be in the future: {date}")
         except ValueError:
-            errors.append(f"invalid change-history date: {entry.group(1)}")
+            errors.append(f"invalid change-history date: {date}")
         end = change_entries[index + 1].start() if index + 1 < len(change_entries) else len(change_content)
         body = change_content[entry.end() : end]
+        observed = field_matches(body)
         for field in CHANGE_FIELDS:
-            count = len(re.findall(rf"^-\s+\*\*{field}\*\*：\s*\S", body, re.MULTILINE))
-            if count != 1:
-                errors.append(f"change-history entry {entry.group(1)} must contain one non-empty **{field}** field")
-        status_match = re.search(r"^-\s+\*\*状态\*\*：\s*(\S.*?)\s*$", body, re.MULTILINE)
-        if status_match and status_match.group(1) not in CHANGE_STATUSES:
-            errors.append(
-                f"change-history entry {entry.group(1)} has unsupported status: {status_match.group(1)}"
-            )
-        elif status_match and status_match.group(1) == "已完成" and parsed_change_date is not None:
+            if required_field(observed, field) is None:
+                errors.append(f"change-history entry {date} must contain one non-empty **{field}** field")
+        status_match = required_field(observed, "状态")
+        status = status_match.group(2).strip() if status_match else None
+        if status and status not in CHANGE_STATUSES:
+            errors.append(f"change-history entry {date} has unsupported status: {status}")
+        elif status == "已完成" and parsed_change_date is not None:
             completed_change_dates.append(parsed_change_date)
     if verified_date and completed_change_dates and verified_date < max(completed_change_dates):
         errors.append("last-verified cannot be earlier than the latest completed change")

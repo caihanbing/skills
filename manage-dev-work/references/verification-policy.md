@@ -6,4 +6,4 @@ Medium and high risk work requires `REV-*` status `PASS`. Review only the affect
 
 Do not treat completed implementation as verification evidence.
 
-For Git work, use `snapshot --repo <repo>` and record the resulting `impl-v2` value in each PASS verification and review record's `证据基线`. Complete checks against that exact state; if the snapshot changes, repeat affected checks and user regression before handoff. The matching digest cannot prove that a person ran a command or performed a review.
+For Git work, use `snapshot --repo <repo>` and record the resulting `impl-v2` value in each PASS verification and review record's `证据基线`. When scope or acceptance changes, confirm the affected requirements with the user and return through `implementing` and `verifying`, even if the digest is unchanged. Re-entry clears old PASS and previous regression outcomes. Repeat the checks required for the current scope before handoff. An equal digest only establishes an equal implementation snapshot.

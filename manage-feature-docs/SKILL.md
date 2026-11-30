@@ -26,7 +26,7 @@ For every new feature, behavior change, or bug fix, invoke `$grill-me` at intake
 
 - Restore context and investigate repository facts read-only. Use code, tests, and existing docs to establish current behavior, symptoms, reproducibility, and technical constraints. Ask the user to establish the desired behavior, scope, exceptions, and observable acceptance criteria, even when the current implementation suggests an answer.
 - Follow `grilling` rounds until the decisions are clear. When the request already specifies all material details, summarize them and ask for one explicit confirmation. Wait for confirmation before creating or updating a Work Item, writing code or tests, or archiving the requested changes.
-- Hand the confirmed requirements, acceptance criteria, and confirmation reference to `$manage-dev-work`. For transfer or resumption of the same scope, reuse that evidence. Reopen affected decisions when the user changes scope or new facts make the confirmed outcome ambiguous. Read-only work and archival of completed work use the applicable operation and the clarification rules below.
+- Hand the confirmed requirements, observable acceptance criteria, actual confirmation reference and summary, and any explicitly deferred scope to `$manage-dev-work` for recording in its REQ and DEC entries. Reuse that evidence for transfer or resumption of the same scope. Reconfirm affected decisions when scope or acceptance changes and reverify through the Work Item workflow. Read-only work and archival of completed work use the applicable operation and the clarification rules below.
 
 Apply this hard gate during requirements analysis, feature development, incremental work, bug fixing, testing, document creation, and document updates.
 

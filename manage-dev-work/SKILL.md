@@ -27,7 +27,7 @@ For a new feature, behavior change, or bug fix, invoke `$grill-me` before creati
    - requirements, acceptance, impacts, decisions, and risks: [work-item-contract.md](references/work-item-contract.md);
    - verification and review: [verification-policy.md](references/verification-policy.md);
    - release or user regression: [release-handoff.md](references/release-handoff.md).
-6. Record confirmed expectations and observable criteria under `## 范围与验收`. Use the existing decision records to preserve the confirmation reference.
+6. Record confirmed expectations and observable criteria under `## 范围与验收`. In a resolved DEC, link the relevant REQ IDs and record the scope, criteria, actual confirmation reference, and a short summary. For a user-confirmed deferral, record the approved scope and link the follow-up as described in the Work Item contract.
 
 ## Merge concurrent edits
 
@@ -43,11 +43,12 @@ For an index conflict, consult both versions (during a Git merge, `git show :2:d
 - Medium and high risk require a recorded passing code review before `handoff-ready`; high risk also requires a release and rollback strategy.
 - `handoff-ready` is not `closed`. If user regression is required, retain `handoff-ready` until its result is recorded as passed.
 - Entering `verifying` records an implementation `verification-basis`; `handoff-ready` and `closed` require the implementation worktree to match it.
-- In Git repositories, bind every PASS verification and review record's `证据基线` to the current `impl-v2` snapshot after the actual check. Changed implementation invalidates old PASS and passed user regression; repeat the checks before handoff. Snapshot matching does not prove a check was actually performed.
+- In Git repositories, bind every PASS verification and review record's `证据基线` to the current `impl-v2` snapshot after the actual check. Re-entering `verifying` invalidates the earlier PASS records and recorded regression results. Return through implementation and reverify when acceptance criteria change, even if the implementation digest is identical.
+- Restore the original Git workspace or fix its Git metadata if a recorded Git basis cannot be checked. A Work Item with a Git basis requires a usable Git snapshot for verification, handoff, closure and migration.
 - Legacy active work items must explicitly migrate in `implementing` with `migrate --repo <repo> --id <work-id>` and be reverified; do not migrate closed history.
 - When `feature-ids` is non-empty, closure requires each ID to resolve to `docs/features/<feature-id>.md` with matching metadata.
 - Closeout invokes the canonical Feature Docs contract for every associated ID; in a Git repository it uses fresh validation against the current implementation snapshot, while a non-Git repository uses structural validation only.
-- Pass `--feature-validator <path-to-feature_docs.py>` to `transition` or `close` when the default sibling validator is not available; the command must support `validate-contract`.
+- Pass the same `--feature-validator <path-to-feature_docs.py>` to `validate --gate closed` and `transition --to closed` or `close` when the sibling validator is unavailable. Canonical validation runs at the closed gate and the validator must support `validate-contract`.
 - At closure, invoke `$manage-feature-docs` to update each associated Feature Doc with durable behavior, decisions, risks, and verification evidence. Do not copy transient task logs into it.
 
 ## Commands
@@ -55,7 +56,7 @@ For an index conflict, consult both versions (during a Git merge, `git show :2:d
 ```bash
 python3 <skill-directory>/scripts/dev_work.py init --repo <repo> --title <title> --type <feature|bugfix|change> --risk <low|medium|high> --features <feature-id> ...
 python3 <skill-directory>/scripts/dev_work.py status --repo <repo> --id <work-id>
-python3 <skill-directory>/scripts/dev_work.py validate --repo <repo> --id <work-id> [--gate <state>]
+python3 <skill-directory>/scripts/dev_work.py validate --repo <repo> --id <work-id> [--gate <state>] [--feature-validator <path>]
 python3 <skill-directory>/scripts/dev_work.py transition --repo <repo> --id <work-id> --to <state>
 python3 <skill-directory>/scripts/dev_work.py close --repo <repo> --id <work-id>
 python3 <skill-directory>/scripts/dev_work.py snapshot --repo <repo>
