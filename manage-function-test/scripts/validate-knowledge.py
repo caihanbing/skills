@@ -40,6 +40,9 @@ RUN_COLUMNS = "case_id 总体状态 assertion_id 预期及来源 本轮实际及
 V1_RUN_COLUMNS = "case_id|总体状态|assertion_id 与断言|预期及来源|本轮实际及证据 ID|断言状态".split("|")
 ASSERTION_RESULTS = {"通过", "失败", "待验", "受阻", "未执行"}
 CASE_EXTENSIONS = {"用例状态", "组件"}
+CASE_ASSERTION_COLUMNS = ["assertion_id", "断言", "预期来源"]
+INLINE_LINK = re.compile(r"!?\[[^\]\n]*" + LINK.pattern)
+GIT_CONFLICT = re.compile(r"^(?:<{7,}|>{7,}|\|{7,})(?:[ \t]+|$)", re.M)
 PLACEHOLDER_EVIDENCE = {
     "todo", "tbd", "n/a", "example", "placeholder", "待补", "待补充", "待确认",
     "待验证", "未记录", "示例", "占位", "无", "同上", "见上", "-", "—",
@@ -164,15 +167,15 @@ class Validator:
             self.error(where, "unknown or missing knowledge state")
         return status
 
-    def evidence(self, status, value, where, source_path=None):
+    def evidence(self, status, value, where, path, structured):
         evidence = state_token(value).lower().rstrip("。.!！")
         if status == "verified" and (not evidence or evidence in PLACEHOLDER_EVIDENCE):
             self.error(where, "verified state requires non-placeholder evidence")
-        if source_path is not None and status in {"observed", "verified"}:
-            sources = self.evidence_links(source_path, value, run_only=True)
-            if status == "observed" and not sources:
+        if status in {"observed", "verified"}:
+            sources = self.evidence_links(path, value, run_only=True, where=where)
+            if structured and status == "observed" and not sources:
                 self.error(where, "observed state requires a traceable evidence link")
-            if status == "verified" and len(sources) < 2:
+            if structured and status == "verified" and len(sources) < 2:
                 self.error(where, "verified state requires two distinct evidence records")
 
     def environment(self, value, known, where):
@@ -309,7 +312,8 @@ class Validator:
             blocked = ", ".join(sorted(node for node in pending if pending[node]))
             self.error("components", f"dependency cycle or blocked by one: {blocked}")
 
-    def items(self, document, where, environments, owners, required, source_path=None):
+    def items(self, document, path, environments, owners, required, structured):
+        where = path.relative_to(self.root).as_posix()
         if "知识条目" not in document and not required:
             return
         rows = list(self.rows(document.get("知识条目", ""), ITEM_COLUMNS, where))
@@ -325,7 +329,7 @@ class Validator:
                     self.error(where, f"duplicate ID: {item} (same environment and baseline)")
                 scopes[item].update(scope)
             status = self.state(status, where)
-            self.evidence(status, evidence, where, source_path)
+            self.evidence(status, evidence, f"{where} / {item}", path, structured)
             self.environment(env, environments, where)
 
     def discover_files(self):
@@ -363,7 +367,7 @@ class Validator:
 
     def catalog_source(self, body):
         scan, self.index_ends_in_example = structure(body)
-        conflict_markers = list(re.finditer(r"^(?:<{7}|>{7}|\|{7})[ \t]+", scan, re.M))
+        conflict_markers = list(GIT_CONFLICT.finditer(scan))
         starts = list(re.finditer(rf"^{re.escape(CATALOG_START)}[ \t]*$", scan, re.M))
         ends = list(re.finditer(rf"^{re.escape(CATALOG_END)}[ \t]*$", scan, re.M))
         if starts or ends:
@@ -427,10 +431,11 @@ class Validator:
             if temporary is not None and temporary.exists():
                 temporary.unlink()
 
-    def classify(self, path, body, indexed_reports):
+    def classify(self, path, body, indexed_reports, historical_paths):
         rel = path.relative_to(self.root)
         folder = rel.parts[0]
-        headers = {name for name, _ in sections(body)}
+        chapter = dict(sections(body))
+        headers = chapter.keys()
         keys = {key for key, _ in FIELD.findall(body)}
         markers = [line.strip() for line in body.splitlines()
                    if line.strip() in {CASE_MARKER, RUN_MARKER, LEGACY_RUN_MARKER}]
@@ -451,9 +456,21 @@ class Validator:
                 self.error(rel, "run report must be directly under reports/")
             if marker is None:
                 self.error(rel, "missing mft-run-report marker")
+            elif marker == LEGACY_RUN_MARKER and modern_report:
+                usage = "report lifecycle" if "报告状态" in keys else "modern report structure"
+                self.error(rel, f"{usage} requires the mft-run-report marker")
             return "report"
-        if marker == CASE_MARKER or (
-            "case_id" in keys and (CASE_EXTENSIONS & keys or set(CASE_FIELDS) <= keys)
+        assertion_table = any(
+            table_line(line)[0] == CASE_ASSERTION_COLUMNS[0]
+            for line in chapter.get("断言", "").splitlines() if line.startswith("|")
+        )
+        case_context = folder == "cases" or "case_id" in keys or "用例" in headers
+        modern_case = case_context and (bool(CASE_EXTENSIONS & keys) or assertion_table)
+        case_identity = {"case_id", "feature_id"} <= keys
+        standard_case = folder == "cases" and len(rel.parts) == 3 and case_identity
+        feature_metadata = any(key == "feature_id" for key, _ in FIELD.findall(chapter.get("元信息", "")))
+        if marker == CASE_MARKER or (modern_case and not feature_metadata) or (
+            standard_case and path not in historical_paths
         ):
             if marker != CASE_MARKER:
                 self.error(rel, "missing mft-case marker")
@@ -464,6 +481,8 @@ class Validator:
             if path.parent != self.root / "features":
                 self.error(rel, "feature document must be directly under features/")
             return "feature"
+        if case_identity and ("用例" in headers or set(CASE_FIELDS) <= keys):
+            return None
         if folder == "components" and (
             "标识" in keys or {"依赖组件", "所需权限/角色"} <= keys
         ):
@@ -485,7 +504,7 @@ class Validator:
             self.warnings.append((rel, "possible knowledge record with no recognized type"))
         return None
 
-    def evidence_links(self, path, value, run_only=False, evidence_anchors=None):
+    def evidence_links(self, path, value, run_only=False, evidence_anchors=None, where=None):
         sources = set()
         for match in LINK.finditer(value):
             found = self.resolve_link(path, match[1])
@@ -505,7 +524,12 @@ class Validator:
                     continue
             if target in self.report_states:
                 run, state = self.report_states[target]
-                if state == "in-progress" and run != self.preflight and (run_only or evidence_anchors is not None):
+                if evidence_anchors is not None and target != path:
+                    continue
+                if where is not None and state == "in-progress" and run != self.preflight:
+                    self.error(where, f"unpublished evidence from in-progress run {run}; "
+                               "keep the pending changes in its run report or a separate worktree, "
+                               "then publish that run's knowledge with its archive")
                     continue
             elif run_only and (not fragment or target.suffix.lower() != ".md"):
                 # Equivalent evidence must point to a concrete project record section.
@@ -554,7 +578,7 @@ class Validator:
             if not all(self.concrete(fields.get(key, "")) for key in ("原因", "恢复条件")):
                 self.error(rel, "pending or blocked case requires reason and recovery")
         if modern:
-            if not self.evidence_links(path, fields.get("证据", "")):
+            if not self.evidence_links(path, fields.get("证据", ""), where=rel):
                 if not (pending and fields.get("证据", "").startswith("待确认")):
                     self.error(rel, "case evidence must link to a project record")
             dependencies = fields.get("组件", "")
@@ -568,7 +592,7 @@ class Validator:
             assertions = set()
             self.assertions_by_case[case_id] = assertions
             if "断言" in document:
-                for aid, text, source in self.rows(document["断言"], ["assertion_id", "断言", "预期来源"], rel):
+                for aid, text, source in self.rows(document["断言"], CASE_ASSERTION_COLUMNS, rel):
                     if self.unique_id(aid, assertions, rel):
                         assertions.add(aid)
                     if not self.concrete(text) or not self.concrete(source, allow_pending=pending):
@@ -576,22 +600,23 @@ class Validator:
             if status == "ready" and not assertions:
                 self.error(rel, "ready case requires at least one assertion declaration")
 
-    def legacy_cases(self, index_path, catalog):
+    def legacy_cases(self, registrations):
         cases, entries = set(), set()
-        if "历史用例" in catalog:
-            reserved = {self.root / rel for rel in self.cases.values()} | set(self.report_states)
-            reserved.update({index_path, self.root / "environments.md"})
-            for case_id, link in self.rows(catalog["历史用例"], ["case_id", "用例"], "index.md"):
-                links = list(LINK.finditer(link))
-                found = self.resolve_link(index_path, links[0][1]) if len(links) == 1 else None
-                if found is None or not (found[2] or found[0].is_file()):
-                    self.error("index.md", "legacy case must link to one existing case record")
-                elif found[:2] in entries or found[0] in reserved:
-                    self.error("index.md", "legacy case target is already registered or is not a case record")
-                else:
-                    entries.add(found[:2])
-                if self.unique_id(case_id, cases | self.cases.keys(), "index.md"):
-                    cases.add(case_id)
+        reserved = {self.root / rel for rel in self.cases.values()} | set(self.report_states)
+        reserved.update({self.root / "index.md", self.root / "environments.md"})
+        for case_id, found in registrations:
+            if found is None or not (found[2] or found[0].is_file()):
+                self.error("index.md", "legacy case must link to one existing case record")
+            elif found[:2] in entries or found[0] in reserved:
+                self.error("index.md", "legacy case target is already registered or is not a case record")
+            else:
+                entries.add(found[:2])
+                declared_ids = {plain(value) for key, value in FIELD.findall(self.structures.get(found[0], ""))
+                                if key == "case_id"}
+                if len(declared_ids) == 1 and case_id not in declared_ids:
+                    self.error("index.md", "legacy case registration disagrees with the declared case_id")
+            if self.unique_id(case_id, cases | self.cases.keys(), "index.md"):
+                cases.add(case_id)
         return cases
 
     def identify_report(self, path, body, runs):
@@ -599,7 +624,8 @@ class Validator:
         fields = FIELD.findall(body)
         ids = [plain(value) for key, value in fields if key == "run_id"]
         markers = {line.strip() for line in body.splitlines()}
-        modern = RUN_MARKER in markers or any(key == "报告状态" for key, _ in fields)
+        has_lifecycle = any(key == "报告状态" for key, _ in fields)
+        modern = RUN_MARKER in markers or has_lifecycle
         if not ids and (modern or LEGACY_RUN_MARKER in markers
                         or LEGACY_RUN_SECTIONS <= {name for name, _ in sections(body)}):
             self.error(rel, "run report is missing run_id")
@@ -614,7 +640,7 @@ class Validator:
         if run and path.name != f"{run}.md":
             self.error(rel, "report filename disagrees with run_id")
         document = self.keyed_sections(body, rel)
-        if not any(key == "报告状态" for key, _ in fields) and self.is_v1_report(document, rel):
+        if not has_lifecycle and self.is_v1_report(document, rel):
             return run, "legacy-mft"
         metadata = document.get("环境与范围", "")
         lifecycle = self.fields(metadata, ["run_id", "报告状态"], rel).get("报告状态", "")
@@ -645,8 +671,8 @@ class Validator:
             if metadata.get(key) and not self.concrete(metadata[key]):
                 self.error(rel, f"invalid placeholder in report field: {key}")
         environment = metadata.get("环境", "")
-        if environment != "未确定":
-            self.environment(environment, environments, rel)
+        if environment != "未确定" and environment not in environments:
+            self.error(rel, "report environment must be one registered environment ID or 未确定")
         report_date = metadata.get("日期", "")
         try:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", report_date):
@@ -679,7 +705,10 @@ class Validator:
             if self.unique_id(evidence_id, evidence_ids, rel):
                 evidence_ids.add(evidence_id)
             end = headings[index + 1].start() if index + 1 < len(headings) else len(evidence_body)
-            if self.concrete(evidence_body[heading.end():end]):
+            content = evidence_body[heading.end():end]
+            narrative = INLINE_LINK.sub("", content)
+            narrative = re.sub(r"(?m)^[ \t]*(?:[-+*]|[0-9]+[.)])(?:[ \t]+|$)", "", narrative)
+            if self.concrete(narrative) or self.evidence_links(path, content, evidence_anchors=set()):
                 evidence_anchors.add(evidence_id)
         grouped = defaultdict(dict)
         for case_id, overall, assertion, expectation, actual, result, reason, recovery in self.rows(
@@ -709,7 +738,7 @@ class Validator:
                 if environment == "未确定":
                     self.error(rel, "executed assertion requires an identified environment")
                 if not self.evidence_links(path, actual, evidence_anchors=evidence_anchors):
-                    self.error(rel, "executed assertion requires a traceable evidence link")
+                    self.error(rel, "executed assertion requires a traceable evidence link from this run")
             if result != "通过" and not (self.concrete(reason) and self.concrete(recovery)):
                 self.error(rel, "non-passing assertion requires reason and recovery")
 
@@ -742,7 +771,13 @@ class Validator:
         index_body = self.catalog_source(self.documents.get(index_path, ""))
         for path, raw in self.documents.items():
             self.scan_credentials(path, raw)
-            self.check_links(path, index_body if path == index_path else self.structures[path])
+            body = index_body if path == index_path else self.structures[path]
+            if path != index_path:
+                conflict = GIT_CONFLICT.search(body)
+                if conflict:
+                    line = body.count("\n", 0, conflict.start()) + 1
+                    self.error(f"{path.relative_to(self.root)}:{line}", "unresolved merge conflict")
+            self.check_links(path, body)
         catalog = self.keyed_sections(index_body, "index.md")
         if not re.search(r"\]\((?:\./)?environments\.md\)", catalog.get("环境", "")):
             self.error("index.md", "environment catalog must link environments.md")
@@ -759,11 +794,18 @@ class Validator:
         graph, items, runs = {}, {}, set()
         indexed_reports = {unquote(match[1].strip("<>")).partition("#")[0]
                            for match in LINK.finditer(catalog.get("报告", ""))}
+        registrations = []
+        if "历史用例" in catalog:
+            for case_id, cell in self.rows(catalog["历史用例"], ["case_id", "用例"], "index.md"):
+                links = list(LINK.finditer(cell))
+                found = self.resolve_link(index_path, links[0][1]) if len(links) == 1 else None
+                registrations.append((case_id, found))
+        historical_paths = {found[0] for _, found in registrations if found is not None}
         records = {}
         for path, body in self.structures.items():
             if path == index_path or path in {self.root / "environments.md", self.root / "scripts/README.md"}:
                 continue
-            kind = self.classify(path, body, indexed_reports)
+            kind = self.classify(path, body, indexed_reports, historical_paths)
             records[path] = kind
             if kind == "report":
                 self.report_states[path] = self.identify_report(path, body, runs)
@@ -779,14 +821,14 @@ class Validator:
                     features[fid] = (rel,)
                     if path.name not in (f"{fid}.md", f"{fid}-web.md"):
                         self.error(rel, "feature filename disagrees with feature_id")
-                evidence_path = path if (path.name == f"{fid}.md" or EVIDENCE_MARKER in body.splitlines()) else None
-                self.items(doc, rel, environments, items, required=True, source_path=evidence_path)
+                structured = path.name == f"{fid}.md" or EVIDENCE_MARKER in map(str.strip, body.splitlines())
+                self.items(doc, path, environments, items, required=True, structured=structured)
             elif kind == "component":
                 fields = self.fields(body, COMPONENT_FIELDS, rel)
                 cid = fields.get("标识", "")
                 status = self.state(fields.get("状态", ""), rel)
-                evidence_path = path if EVIDENCE_MARKER in body.splitlines() else None
-                self.evidence(status, fields.get("证据", ""), rel, evidence_path)
+                structured = EVIDENCE_MARKER in map(str.strip, body.splitlines())
+                self.evidence(status, fields.get("证据", ""), rel, path, structured)
                 if self.unique_id(cid, components, rel):
                     components[cid] = (rel, status)
                     if cid != path.stem:
@@ -800,8 +842,8 @@ class Validator:
                             else:
                                 self.error(rel, "invalid dependency ID (use comma-separated IDs or 无)")
                 self.environment(fields.get("适用环境", ""), environments, rel)
-                self.items(self.keyed_sections(body, rel), rel, environments, items, required=False,
-                           source_path=evidence_path)
+                self.items(self.keyed_sections(body, rel), path, environments, items, required=False,
+                           structured=structured)
             elif kind == "report":
                 reports[rel] = (rel,)
                 run, state = self.report_states[path]
@@ -811,7 +853,7 @@ class Validator:
         for path, kind in records.items():
             if kind == "case":
                 self.validate_case(path, self.structures[path], features, components)
-        legacy_cases = self.legacy_cases(index_path, catalog)
+        legacy_cases = self.legacy_cases(registrations)
         for path, (run, state) in self.report_states.items():
             target_preflight = self.preflight is not None and run == self.preflight
             if state == "finalized" or (state == "in-progress" and target_preflight):
@@ -827,8 +869,8 @@ class Validator:
             fields = self.fields(body, SCRIPT_FIELDS, where)
             rel = fields.get("路径", "")
             status = self.state(fields.get("状态", ""), where)
-            evidence_path = self.root / where if EVIDENCE_MARKER in body.splitlines() else None
-            self.evidence(status, fields.get("证据", ""), where, evidence_path)
+            structured = EVIDENCE_MARKER in map(str.strip, body.splitlines())
+            self.evidence(status, fields.get("证据", ""), f"{where} / {name}", self.root / where, structured)
             self.environment(fields.get("环境", ""), environments, where)
             path = self.root / rel
             if path.parent != self.root / "scripts" or path.name != name or path not in self.files:

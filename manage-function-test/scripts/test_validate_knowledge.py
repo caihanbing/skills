@@ -336,6 +336,45 @@ class KnowledgeValidationTest(unittest.TestCase):
         self.change("reports/run-first.md", "**run_id**: run-first", "**run_id**: run-other")
         self.run_validator(1, "report filename disagrees with run_id")
 
+    def test_shared_publication_recovers_from_cross_draft_evidence(self):
+        self.case("sample-first")
+        for run in ("run-a", "run-b"):
+            self.modern_run(run, finalized=False)
+        feature = "features/sample-web.md"
+        self.change(feature, "## 元信息", "<!-- mft-evidence -->\n\n## 元信息")
+        baseline = (self.root / feature).read_text()
+        rows = {
+            run: f"| observed-{run} | observed | local | v2 | [记录](../reports/{run}.md#attempt-1) |\n"
+            for run in ("run-a", "run-b")
+        }
+        self.write(feature, baseline + rows["run-a"] + rows["run-b"])
+        for run, other in (("run-a", "run-b"), ("run-b", "run-a")):
+            with self.subTest(run=run):
+                result = self.run_validator(1, f"unpublished evidence from in-progress run {other}",
+                                            options=("--preflight", run))
+                self.assertIn("keep the pending changes in its run report or a separate worktree", result.stderr)
+        # Withdraw only the unpublished knowledge of B. Its report stays in the shared workspace.
+        self.write(feature, baseline + rows["run-a"])
+        self.run_validator(0, options=("--preflight", "run-a"))
+        self.modern_run("run-a")
+        self.run_validator(0, options=("--finalize-check", "run-a"))
+        self.write(feature, baseline + rows["run-a"] + rows["run-b"])
+        self.run_validator(0, options=("--preflight", "run-b"))
+        self.modern_run("run-b")
+        self.run_validator(0, options=("--finalize-check", "run-b"))
+
+    def test_verified_knowledge_cannot_keep_an_extra_unpublished_reference(self):
+        self.modern_run("run-draft", finalized=False)
+        self.case("sample-first")
+        self.modern_run("run-first")
+        rel = "features/sample-web.md"
+        self.change(rel, "## 元信息", "<!-- mft-evidence -->\n\n## 元信息")
+        self.change(rel, "| observed |", "| verified |")
+        self.change(rel, "#证据) |", "#证据) [复验](../reports/run-first.md#attempt-1) "
+                    "[草稿](../reports/run-draft.md#attempt-1) |")
+        self.run_validator(1, "unpublished evidence from in-progress run run-draft",
+                           options=("--finalize-check", "run-first"))
+
     def test_draft_allowed_but_never_counts_as_archived(self):
         self.draft("unfinished")
         result = self.run_validator(0, options=("--sync-index",))
@@ -406,6 +445,50 @@ class KnowledgeValidationTest(unittest.TestCase):
         target = "reports/run-first.md"
         self.change(target, "[本轮](#attempt-1)", "[草稿](unfinished.md#环境与范围)")
         self.run_validator(1, "executed assertion requires a traceable evidence link")
+
+    def test_historical_reports_only_count_as_comparison_for_executed_assertions(self):
+        self.case("sample-first")
+        rel = "reports/run-first.md"
+        local = "[本轮](#attempt-1)"
+        historical = "[历史](2026-11-27-sample.md#证据)"
+        for status in ("通过", "失败"):
+            with self.subTest(status=status):
+                self.modern_run("run-first", status=status)
+                self.change(rel, local, historical)
+                self.run_validator(1, "requires a traceable evidence link from this run",
+                                   options=("--finalize-check", "run-first"))
+                self.change(rel, historical, f"{historical} {local}")
+                self.run_validator(0, options=("--finalize-check", "run-first"))
+
+    def test_local_evidence_anchor_cannot_wrap_only_a_historical_report(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        rel = "reports/run-first.md"
+        self.change(rel, "观察记录。", "- [历史记录](2026-11-27-sample.md#证据)")
+        self.run_validator(1, "requires a traceable evidence link from this run",
+                           options=("--finalize-check", "run-first"))
+        self.write("reports/artifacts/run-first.txt", "当前运行输出")
+        self.change(rel, "- [历史记录]", "- [本轮附件](artifacts/run-first.txt)\n- [历史记录]")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
+
+    def test_ready_case_evidence_cannot_publish_another_draft(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        self.draft("run-draft")
+        self.change("cases/sample/sample-first.md", "2026-11-27-sample.md#证据", "run-draft.md#环境与范围")
+        for command in (("--finalize-check", "run-first"), ("--sync-index",)):
+            self.run_validator(1, "unpublished evidence from in-progress run run-draft", options=command)
+
+    def test_finalized_report_accepts_current_attachment_and_equivalent_project_record(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        self.write("reports/artifacts/run-first.txt", "当前运行输出")
+        self.write("../run-notes.md", "## Run first\n\n当前运行观察。\n")
+        rel = "reports/run-first.md"
+        self.change(rel, "[本轮](#attempt-1)", "[附件](artifacts/run-first.txt)")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
+        self.change(rel, "[附件](artifacts/run-first.txt)", "[项目记录](../../run-notes.md#run-first)")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
 
     def test_final_report_needs_evidence_content(self):
         self.case("sample-first")
@@ -490,6 +573,129 @@ class KnowledgeValidationTest(unittest.TestCase):
             handle.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
                          "| sample-first | [现有用例](cases/existing.md) |\n")
         self.write("cases/existing.md", "# 测试资料\n")
+        self.modern_run("run-first")
+        self.run_validator(0)
+
+    def test_unmarked_full_v1_case_works_at_historical_location_and_can_be_registered(self):
+        self.case("sample-first")
+        path = self.root / "cases/sample/sample-first.md"
+        body = path.read_text().partition("## 断言")[0].replace("<!-- mft-case -->\n", "")
+        body = body.replace("- **用例状态**: ready\n- **组件**: prep", "")
+        path.unlink()
+        self.write("cases/existing.md", "# 历史用例\n" + body.replace("../../reports/", "../reports/"))
+        self.run_validator(0)
+        with (self.root / "index.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         "| sample-first | [已有用例](cases/existing.md#用例) |\n")
+        self.modern_run("run-first")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
+        self.change("cases/existing.md", "## 用例", "## 用例\n\n- **用例状态**: ready")
+        self.run_validator(1, "missing mft-case marker")
+
+    def test_unmarked_case_with_new_assertions_cannot_use_historical_path(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        self.change(rel, "<!-- mft-case -->\n", "")
+        self.change(rel, "- **用例状态**: ready\n- **组件**: prep", "")
+        path = self.root / rel
+        self.write("cases/existing.md", path.read_text().replace("../../reports/", "../reports/"))
+        path.unlink()
+        self.run_validator(1, "missing mft-case marker")
+
+    def test_unmarked_v1_shape_at_standard_path_requires_marker_or_registration(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        path = self.root / rel
+        old = path.read_text().partition("## 断言")[0].replace("<!-- mft-case -->\n", "")
+        self.write(rel, old.replace("- **用例状态**: ready\n- **组件**: prep", ""))
+        self.run_validator(1, "missing mft-case marker")
+        with (self.root / "index.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         f"| sample-first | [已有用例]({rel}#用例) |\n")
+        self.run_validator(0)
+
+    def test_historical_case_can_be_registered_inside_its_feature_archive(self):
+        rel = "features/sample-web.md"
+        with (self.root / rel).open("a", encoding="utf-8") as stream:
+            stream.write("\n## 用例\n\n- **case_id**: existing-case\n")
+        with (self.root / "index.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         f"| existing-case | [旧用例]({rel}#用例) |\n")
+        self.modern_run("run-first", case_id="existing-case")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
+
+    def test_registered_historical_case_respects_declared_id(self):
+        self.write("cases/existing.md", "## 用例\n\n- **case_id**: existing-case\n")
+        with (self.root / "index.md").open("a", encoding="utf-8") as stream:
+            stream.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         "| sample-first | [旧用例](cases/existing.md#用例) |\n")
+        self.run_validator(1, "legacy case registration disagrees with the declared case_id")
+        self.change("index.md", "| sample-first | [旧用例]", "| existing-case | [旧用例]")
+        self.run_validator(0)
+
+    def test_marked_component_and_script_require_structured_evidence(self):
+        for file, header in (("components/prep.md", ""), ("scripts/README.md", "## smoke.py\n")):
+            with self.subTest(file=file):
+                path = self.root / file
+                before = path.read_text()
+                self.write(file, before.replace(header, header + "<!-- mft-evidence -->\n", 1))
+                self.run_validator(1, "observed state requires a traceable evidence link")
+                self.write(file, before)
+
+    def test_git_conflicts_in_managed_documents_block_final_check_and_sync(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        index = self.root / "index.md"
+        before = index.read_bytes()
+        conflict = "<<<<<<< HEAD\n左侧\n=======\n右侧\n>>>>>>> branch\n"
+        for rel in ("reports/run-first.md", "cases/sample/sample-first.md",
+                    "components/prep.md", "features/sample-web.md", "scripts/README.md"):
+            with self.subTest(rel=rel):
+                original = (self.root / rel).read_text()
+                self.write(rel, original + "\n" + conflict)
+                self.run_validator(1, "unresolved merge conflict", options=("--finalize-check", "run-first"))
+                self.run_validator(1, "unresolved merge conflict", options=("--sync-index",))
+                self.assertEqual(before, index.read_bytes())
+                self.write(rel, original + "\nSetext heading\n=======\n\n```text\n" + conflict + "```\n")
+                self.run_validator(0, options=("--finalize-check", "run-first"))
+                self.write(rel, original)
+
+    def test_derived_catalog_conflict_can_still_be_rebuilt(self):
+        index = self.root / "index.md"
+        before = index.read_bytes()
+        with index.open("ab") as stream:
+            stream.write(b"\n<!-- mft-catalog:start -->\n<<<<<<< HEAD\nleft\n=======\n"
+                         b"right\n>>>>>>> branch\n<!-- mft-catalog:end -->\n")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(before))
+        self.assertNotIn(b"<<<<<<<", index.read_bytes())
+
+    def test_modern_report_cannot_downgrade_to_wft_by_removing_lifecycle(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        rel = "reports/run-first.md"
+        self.change(rel, "<!-- mft-run-report -->", "<!-- wft-run-report -->")
+        self.change(rel, "- **报告状态**: finalized\n", "")
+        self.change("index.md", "[记录](reports/2026-11-27-sample.md) |",
+                    "[记录](reports/2026-11-27-sample.md) |\n"
+                    "| 2026-11-30 | [改标记的报告](reports/run-first.md) |")
+        self.run_validator(1, "modern report structure requires the mft-run-report marker")
+
+    def test_new_report_requires_its_marker_and_one_environment(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        original_env = (self.root / "environments.md").read_text()
+        self.write("environments.md", original_env + "\n\n" + original_env.replace("## local", "## another"))
+        rel = "reports/run-first.md"
+        self.change(rel, "**环境**: local", "**环境**: local,another")
+        self.change("components/prep.md", "**适用环境**: local", "**适用环境**: local,another")
+        self.run_validator(1, "report environment must be one registered environment ID")
+        self.change(rel, "**环境**: local,another", "**环境**: local")
+        self.run_validator(0)
+        self.change(rel, "<!-- mft-run-report -->", "<!-- wft-run-report -->")
+        self.run_validator(1, "report lifecycle requires the mft-run-report marker")
+        self.write("reports/2026-11-27-sample.md",
+                   "<!-- wft-run-report -->\n\n## 证据\n\n- **run_id**: sample-run\n")
         self.modern_run("run-first")
         self.run_validator(0)
 
