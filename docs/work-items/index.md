@@ -13,6 +13,7 @@
 | [`WORK-20261115-003`](WORK-20261115-003.md) | 修复阶段门禁与稀疏快照 | change | high | closed | manage-feature-docs, manage-dev-work | 2026-11-15 |
 | [`WORK-20261115-004`](WORK-20261115-004.md) | 修复档案写入与 Markdown 边界 | change | medium | closed | manage-feature-docs, manage-dev-work | 2026-11-15 |
 | [`WORK-20261130-001`](WORK-20261130-001.md) | 前置需求确认并降低档案合并冲突 | change | medium | closed | manage-feature-docs, manage-dev-work | 2026-11-30 |
+| [`WORK-20261130-b642969db945`](WORK-20261130-b642969db945.md) | 功能测试管理归档与知识校验整改 | change | high | closed | manage-function-test | 2026-11-30 |
 | [`WORK-20261130-ef174b1b95c7`](WORK-20261130-ef174b1b95c7.md) | 收敛功能档案与研发过程确定性校验 | change | medium | closed | manage-feature-docs, manage-dev-work | 2026-11-30 |
 | [`WORK-20261130-f3bf0193074b`](WORK-20261130-f3bf0193074b.md) | 升级功能测试管理技能 | change | high | closed | manage-function-test | 2026-11-30 |
 <!-- manage-dev-work:index:end -->

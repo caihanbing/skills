@@ -103,13 +103,89 @@ class KnowledgeValidationTest(unittest.TestCase):
 
     def case(self, case_id, feature="sample"):
         self.write(f"cases/{feature}/{case_id}.md", "<!-- mft-case -->\n\n## 用例\n\n" + fields(
-            "case_id feature_id 目标 适用条件 角色 前置调用 输入 操作 断言与预期来源 清理 证据",
-            {"case_id": case_id, "feature_id": feature,
-             "证据": "[复现](../../reports/2026-11-27-sample.md#证据)"}
+            "case_id feature_id 目标 适用条件 角色 前置调用 输入 操作 断言与预期来源 清理 证据 用例状态 组件",
+            {"case_id": case_id, "feature_id": feature, "目标": "验证连接查询",
+             "适用条件": "Web v1", "角色": "reader", "前置调用": "探测连接",
+             "输入": "授权夹具", "操作": "打开结果", "断言与预期来源": "见下表",
+             "清理": "无", "证据": "[复现](../../reports/2026-11-27-sample.md#证据)",
+             "用例状态": "ready", "组件": "prep"}
+        ) + (
+            "\n\n## 断言\n\n| assertion_id | 断言 | 预期来源 |\n"
+            "| --- | --- | --- |\n| shows-result | 显示连接 | 已确认验收契约 |\n"
         ))
 
-    def modern_run(self, run_id):
-        self.write(f"reports/{run_id}.md", f"<!-- mft-run-report -->\n\n- **run_id**: {run_id}\n")
+    def modern_run(self, run_id, case_id="sample-first", status="通过", finalized=True):
+        reason = "无 | 无" if status == "通过" else "授权会话过期 | 恢复授权会话"
+        actual = "[本轮](#attempt-1)" if status in {"通过", "失败"} else "未执行"
+        preflight = (
+            "- **预校验命令**: python3 validate-knowledge.py docs/testing --preflight " + run_id
+            + "\n- **预校验模式**: project\n- **预校验退出码**: 0\n- **预校验摘要**: 项目预校验通过。\n"
+        ) if finalized else ""
+        lifecycle = "finalized" if finalized else "in-progress"
+        self.write(f"reports/{run_id}.md", f"""<!-- mft-run-report -->
+
+# 功能测试报告
+
+## 环境与范围
+
+- **run_id**: {run_id}
+- **报告状态**: {lifecycle}
+- **环境**: local
+- **日期**: 2026-11-30
+- **执行者**: 测试执行者
+- **范围**: 连接查询
+- **产品形态**: Web
+- **版本与映射**: Web v1，源码映射已核对
+- **角色与授权**: reader，获授权只读
+
+## 用例与逐项断言
+
+| case_id | 总体状态 | assertion_id | 预期及来源 | 本轮实际及证据 | 断言状态 | 原因 | 恢复条件 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| {case_id} | {status} | shows-result | 显示连接，已确认验收契约 | {actual} | {status} | {reason} |
+
+## 证据
+
+### attempt-1
+
+观察记录。
+
+## 交互与 UI 验收
+
+本轮检查结果视图。
+
+## 确定缺陷
+
+本轮未发现。
+
+## 疑似缺陷
+
+本轮未发现。
+
+## 建议优化
+
+本轮未发现。
+
+## 资源台账与清理
+
+无副作用。
+
+## 执行效率
+
+未计量。
+
+## 知识更新与待验
+
+已登记用例与报告。
+
+{preflight}""")
+
+    def draft(self, run_id):
+        self.write(
+            f"reports/{run_id}.md",
+            f"<!-- mft-run-report -->\n\n## 环境与范围\n\n"
+            f"- **run_id**: {run_id}\n- **报告状态**: in-progress\n"
+        )
 
     def test_independent_additions_and_repeatable_index_rebuild(self):
         index = self.root / "index.md"
@@ -118,7 +194,7 @@ class KnowledgeValidationTest(unittest.TestCase):
         self.modern_run("run-first")
         self.run_validator(0)
         self.case("sample-second")
-        self.modern_run("run-second")
+        self.modern_run("run-second", "sample-second")
         self.run_validator(0)
         self.assertEqual(manual, index.read_bytes())
         self.run_validator(0, options=("--sync-index",))
@@ -194,7 +270,7 @@ class KnowledgeValidationTest(unittest.TestCase):
         self.assertEqual(before, index.read_bytes())
 
     def test_marked_report_outside_reports_root_is_rejected(self):
-        self.modern_run("run-first")
+        self.draft("run-first")
         nested = self.root / "reports/nested"
         nested.mkdir()
         (self.root / "reports/run-first.md").rename(nested / "run-first.md")
@@ -223,6 +299,25 @@ class KnowledgeValidationTest(unittest.TestCase):
         self.assertIn("sample-first.md", index)
         self.assertNotIn("sample-old.md", index)
 
+    def test_marked_v1_case_keeps_legacy_free_text(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        self.change(rel, "- **用例状态**: ready\n- **组件**: prep", "")
+        body = (self.root / rel).read_text()
+        self.write(rel, body.partition("## 断言")[0])
+        self.change(rel, "[复现](../../reports/2026-11-27-sample.md#证据)", "待补")
+        self.run_validator(0)
+
+    def test_modern_run_suffix_and_safe_encoded_filename(self):
+        self.draft("run-first")
+        path = self.root / "reports/run-first.md"
+        path.rename(path.with_suffix(".MD"))
+        self.run_validator(1, "report filename disagrees with run_id")
+        path.with_suffix(".MD").unlink()
+        self.write("notes.md", "[环境](environments%2Emd#local)\n")
+        self.run_validator(0)
+        self.run_validator(0, mode="package")
+
     def test_case_ownership_and_duplicate_ids(self):
         self.case("sample-first")
         self.case("sample-first", feature="missing")
@@ -237,9 +332,313 @@ class KnowledgeValidationTest(unittest.TestCase):
         self.run_validator(1, "missing Markdown heading anchor")
 
     def test_modern_report_needs_matching_filename(self):
-        self.modern_run("run-first")
+        self.draft("run-first")
         self.change("reports/run-first.md", "**run_id**: run-first", "**run_id**: run-other")
         self.run_validator(1, "report filename disagrees with run_id")
+
+    def test_draft_allowed_but_never_counts_as_archived(self):
+        self.draft("unfinished")
+        result = self.run_validator(0, options=("--sync-index",))
+        self.assertIn("1 in-progress", result.stdout)
+        self.assertNotIn("unfinished", (self.root / "index.md").read_text())
+        self.run_validator(1, "report is not finalized", options=("--finalize-check", "unfinished"))
+        self.run_validator(1, "missing required report section", options=("--preflight", "unfinished"))
+
+    def test_preflight_then_final_check_preserves_report_bytes(self):
+        self.case("sample-first")
+        self.modern_run("run-first", finalized=False)
+        self.run_validator(0, options=("--preflight", "run-first"))
+        self.modern_run("run-first")
+        path = self.root / "reports/run-first.md"
+        before = path.read_bytes()
+        result = self.run_validator(0, options=("--finalize-check", "run-first"))
+        self.assertIn("Archive structural validation passed", result.stdout)
+        self.assertEqual(before, path.read_bytes())
+        self.run_validator(2, "requires project mode", mode="package",
+                           options=("--finalize-check", "run-first"))
+
+    def test_finalized_shell_and_missing_lifecycle_are_rejected(self):
+        rel = "reports/run-first.md"
+        self.write(rel, "<!-- mft-run-report -->\n\n- **run_id**: run-first\n")
+        self.run_validator(1, "报告状态")
+        self.write(rel, "<!-- mft-run-report -->\n\n## 环境与范围\n\n"
+                   "- **run_id**: run-first\n- **报告状态**: finalized\n")
+        before = (self.root / "index.md").read_bytes()
+        self.run_validator(1, "missing required report section", options=("--sync-index",))
+        self.assertEqual(before, (self.root / "index.md").read_bytes())
+
+    def test_partial_report_counts_assertions_and_keeps_old_scope(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        with (self.root / rel).open("a", encoding="utf-8") as handle:
+            handle.write("| exports-result | 导出结果 | 验收契约 |\n")
+        self.modern_run("run-first")
+        target = "reports/run-first.md"
+        self.change(target, "| sample-first | 通过 |", "| sample-first | 部分通过 |")
+        self.change(target, "| 通过 | 无 | 无 |\n",
+                    "| 通过 | 无 | 无 |\n"
+                    "| sample-first | 部分通过 | exports-result | 按契约导出 | 未执行 | 受阻 | 缺权限 | 恢复角色 |\n")
+        self.run_validator(0)
+        self.change(target, "| sample-first | 部分通过 |", "| sample-first | 通过 |")
+        self.run_validator(1, "case result disagrees")
+        self.change(target, "| sample-first | 通过 |", "| sample-first | 部分通过 |")
+        with (self.root / rel).open("a", encoding="utf-8") as handle:
+            handle.write("| shows-count | 显示总数 | 新版验收契约 |\n")
+        self.run_validator(0)
+
+    def test_existing_full_mft_v1_report_is_legacy_only(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        rel = "reports/run-first.md"
+        self.change(rel, "- **报告状态**: finalized\n", "")
+        self.change(rel, "| assertion_id | 预期及来源 | 本轮实际及证据 | 断言状态 | 原因 | 恢复条件 |",
+                    "| assertion_id 与断言 | 预期及来源 | 本轮实际及证据 ID | 断言状态 |")
+        self.change(rel, "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                    "| --- | --- | --- | --- | --- | --- |")
+        self.change(rel, "| 通过 | 无 | 无 |\n", "| 通过 |\n")
+        self.run_validator(0, options=("--sync-index",))
+        self.run_validator(1, "report is not finalized", options=("--finalize-check", "run-first"))
+
+    def test_draft_cannot_supply_runtime_evidence_to_a_final_report(self):
+        self.case("sample-first")
+        self.draft("unfinished")
+        self.modern_run("run-first")
+        target = "reports/run-first.md"
+        self.change(target, "[本轮](#attempt-1)", "[草稿](unfinished.md#环境与范围)")
+        self.run_validator(1, "executed assertion requires a traceable evidence link")
+
+    def test_final_report_needs_evidence_content(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        target = "reports/run-first.md"
+        self.change(target, "观察记录。", "")
+        self.run_validator(1, "executed assertion requires a traceable evidence link")
+        self.modern_run("run-first")
+        self.change(target, "[本轮](#attempt-1)", "[本轮](../index.md#环境)")
+        self.run_validator(1, "executed assertion requires a traceable evidence link")
+
+    def test_fake_heading_inside_example_is_not_an_anchor(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        self.change("reports/run-first.md", "### attempt-1\n\n观察记录。",
+                    "```markdown\n### attempt-1\n观察示例。\n```")
+        self.run_validator(1, "missing Markdown heading anchor")
+
+    def test_registered_historical_cases_can_share_a_document(self):
+        with (self.root / "index.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         "| sample-first | [第一个](cases/existing.md#first) |\n"
+                         "| sample-second | [第二个](cases/existing.md#second) |\n")
+        self.write("cases/existing.md", "# 历史测试资料\n\n## First\n\n## Second\n")
+        self.modern_run("run-first")
+        self.run_validator(0)
+
+    def test_finalized_missing_field_and_invalid_results(self):
+        self.case("sample-first")
+        self.modern_run("run-first")
+        self.change("reports/run-first.md", "- **环境**: local\n", "")
+        self.run_validator(1, "required field is missing or empty: 环境")
+        self.modern_run("run-first", status="错误")
+        self.run_validator(1, "invalid report result")
+
+    def test_blocked_failed_and_unexecuted_are_archivable(self):
+        self.case("sample-first")
+        for status in ("受阻", "失败", "未执行"):
+            with self.subTest(status=status):
+                self.modern_run("run-first", status=status)
+                output = self.run_validator(0, options=("--finalize-check", "run-first"))
+                self.assertIn("Archive structural validation passed", output.stdout)
+        self.change("reports/run-first.md", "恢复授权会话", "无")
+        self.run_validator(1, "reason and recovery")
+
+    def test_report_blocked_before_selecting_an_environment(self):
+        self.case("sample-first")
+        self.modern_run("run-first", status="受阻")
+        self.change("reports/run-first.md", "**环境**: local", "**环境**: 未确定")
+        self.run_validator(0, options=("--finalize-check", "run-first"))
+        self.modern_run("run-first")
+        self.change("reports/run-first.md", "**环境**: local", "**环境**: 未确定")
+        self.run_validator(1, "executed assertion requires an identified environment")
+
+    def test_sync_preserves_bom_before_a_managed_catalog_at_start(self):
+        index = self.root / "index.md"
+        original = index.read_bytes()
+        index.write_bytes(b"\xef\xbb\xbf<!-- mft-catalog:start -->\n<!-- mft-catalog:end -->\n" + original)
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(b"\xef\xbb\xbf<!-- mft-catalog:start -->"))
+        self.assertTrue(index.read_bytes().endswith(original))
+
+    def test_sync_preserves_bom_and_handwriting_before_catalog(self):
+        index = self.root / "index.md"
+        manual = b"\xef\xbb\xbf" + index.read_bytes() + b"\nHandwritten before the catalog.\n"
+        index.write_bytes(manual + b"<!-- mft-catalog:start -->\n<!-- mft-catalog:end -->\n")
+        self.case("sample-first")
+        self.run_validator(0, options=("--sync-index",))
+        self.assertTrue(index.read_bytes().startswith(manual))
+
+    def test_report_checks_case_and_assertion_owner(self):
+        self.case("sample-first")
+        self.modern_run("run-first", "missing")
+        self.run_validator(1, "unknown case_id")
+        self.modern_run("run-first")
+        self.change("reports/run-first.md", "| shows-result |", "| unrelated |")
+        self.run_validator(1, "assertion_id does not belong")
+
+    def test_registered_legacy_case_is_allowed(self):
+        with (self.root / "index.md").open("a", encoding="utf-8") as handle:
+            handle.write("\n## 历史用例\n\n| case_id | 用例 |\n| --- | --- |\n"
+                         "| sample-first | [现有用例](cases/existing.md) |\n")
+        self.write("cases/existing.md", "# 测试资料\n")
+        self.modern_run("run-first")
+        self.run_validator(0)
+
+    def test_new_case_without_marker_and_invalid_placeholders(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        self.change(rel, "<!-- mft-case -->\n", "")
+        self.run_validator(1, "missing mft-case marker")
+        self.case("sample-first")
+        self.change(rel, "**操作**: 打开结果", "**操作**: 占位")
+        self.run_validator(1, "invalid placeholder")
+
+    def test_unknown_component_duplicate_assertion_and_pending_case(self):
+        self.case("sample-first")
+        rel = "cases/sample/sample-first.md"
+        self.change(rel, "**组件**: prep", "**组件**: missing")
+        self.run_validator(1, "unknown component ID")
+        self.case("sample-first")
+        with (self.root / rel).open("a", encoding="utf-8") as handle:
+            handle.write("| shows-result | 显示连接 | 验收契约 |\n")
+        self.run_validator(1, "duplicate ID: shows-result")
+        self.case("sample-first")
+        self.change(rel, "**用例状态**: ready", "**用例状态**: blocked")
+        self.change(rel, "**断言与预期来源**: 见下表", "**断言与预期来源**: 待确认")
+        self.run_validator(1, "reason and recovery")
+        self.change(rel, "**用例状态**: blocked", "**用例状态**: blocked\n"
+                    "- **原因**: 缺少业务预期\n- **恢复条件**: 用户确认结果")
+        self.run_validator(0)
+
+    def test_structured_verification_needs_distinct_evidence(self):
+        rel = "features/sample-web.md"
+        self.change(rel, "## 元信息", "<!-- mft-evidence -->\n\n## 元信息")
+        original = "[初测](../reports/2026-11-27-sample.md#证据)"
+        self.change(rel, f"| observed | local | v1 | {original}", "| verified | local | v1 | 任意说明")
+        self.run_validator(1, "two distinct evidence")
+        self.change(rel, "任意说明", f"{original} {original}")
+        self.run_validator(1, "two distinct evidence")
+        self.write("reports/second-run.md", "## 证据\n\n独立复验记录。\n")
+        self.change("index.md", "2026-11-27-sample.md) |",
+                    "2026-11-27-sample.md) |\n| 2026-11-30 | [复验](reports/second-run.md) |")
+        self.change(rel, f"{original} {original}", f"{original} [复验](../reports/second-run.md#证据)")
+        self.run_validator(0)
+
+    def test_bom_blank_lines_and_wrong_report_directory(self):
+        self.draft("run-first")
+        path = self.root / "reports/run-first.md"
+        body = "\ufeff\n" + path.read_text()
+        path.unlink()
+        self.write("staging/run-first.md", body)
+        self.run_validator(1, "run report must be directly under reports/")
+        self.write("reports/run-first.md", body)
+        (self.root / "staging/run-first.md").unlink()
+        self.run_validator(1, "report marker must be on the first line")
+
+    def test_nested_feature_and_unmarked_report_signature(self):
+        self.write("features/sub/hidden.md", "## 元信息\n\n- **feature_id**: hidden\n")
+        self.run_validator(1, "feature document must be directly under features/")
+        (self.root / "features/sub/hidden.md").unlink()
+        self.draft("run-first")
+        self.change("reports/run-first.md", "<!-- mft-run-report -->\n", "")
+        self.run_validator(1, "missing mft-run-report marker")
+
+    def test_markdown_examples_do_not_define_records_fields_or_anchors(self):
+        sample = (
+            "\n## 示例\n\n```markdown\n## 功能\n## 元信息\n"
+            "<!-- mft-run-report -->\n- **run_id**: invalid-example\n"
+            "- **feature_id**: invalid-example\n[坏链接](missing.md)\n```\n"
+            "\n    <!-- mft-run-report -->\n    - **run_id**: invalid-indent\n"
+        )
+        with (self.root / "index.md").open("a", encoding="utf-8") as handle:
+            handle.write(sample)
+        self.write("notes.md", sample)
+        self.run_validator(0)
+
+    def test_multiline_html_comment_cannot_define_records_or_anchors(self):
+        self.write("notes.md", "<!--\n## Hidden\n<!-- mft-run-report -->\n")
+        self.run_validator(0)
+        self.write("notes.md", "<!--\n## Hidden\n-->\n[broken](#hidden)\n")
+        self.run_validator(1, "missing Markdown heading anchor")
+
+    def test_mounted_script_directory_is_rejected_without_reading_contents(self):
+        external = self.root.parent / "external"
+        external.mkdir()
+        (external / "secret.sh").write_bytes(b"\xff")
+        (self.root / "scripts/vendor").symlink_to(external, target_is_directory=True)
+        self.run_validator(1, "managed symlink is not allowed")
+        self.run_validator(1, "managed symlink is not allowed", "package")
+
+    def test_nested_symlink_cannot_use_project_links_to_access_outside_file(self):
+        external = self.root.parent.parent.parent / "outside.md"
+        external.write_bytes(b"\xff")
+        project_documents = self.root.parent.parent / "docs"
+        (project_documents / "outside.md").symlink_to(external)
+        rel = "features/sample-web.md"
+        self.change(rel, "**功能名**: 样例", "**功能名**: [权威](../../outside.md#secret)")
+        self.run_validator(1, "local link escapes project")
+        self.run_validator(0, "external project reference pending", "package")
+
+    def test_credential_scan_includes_fenced_examples(self):
+        dummy = "not-a-real-secret-value"
+        self.write("notes.md", f"~~~bash\nexport PASSWORD={dummy}\n~~~\n")
+        output = self.run_validator(1, "notes.md:2: possible literal credential")
+        self.assertNotIn(dummy, output.stderr + output.stdout)
+
+    def test_package_rejects_outside_project_traversal_and_absolute_paths(self):
+        file = "features/sample-web.md"
+        self.change(file, "**功能名**: 样例", "**功能名**: [外部](../../../../outside.md)")
+        self.run_validator(1, "local link escapes project", "package")
+        self.change(file, "../../../../outside.md", "%2e%2e/%2e%2e/outside.md")
+        self.run_validator(1, "unsafe local link path", "package")
+        self.change(file, "%2e%2e/%2e%2e/outside.md", "/tmp/outside.md")
+        self.run_validator(1, "absolute local link cannot be deferred in package mode", "package")
+
+    def test_standalone_package_resolves_aliases_against_virtual_project(self):
+        relocated = self.root.parent.parent / "unpacked"
+        self.root.rename(relocated)
+        self.root = relocated
+        self.write("notes.md", "[内部](../testing/missing.md)\n")
+        self.run_validator(1, "missing local link target", "package")
+        self.write("missing.md", "# 成员\n")
+        result = self.run_validator(0, mode="package")
+        self.assertIn("Pending external project references: 0", result.stdout)
+
+    def test_inline_cookies_and_secrets_after_safe_cookie_references(self):
+        dummy = "fake-session-value"
+        for line in (f"curl -H 'Cookie: sessionid={dummy}'",
+                     f"Cookie: csrf=${{CSRF}}; sessionid={dummy}"):
+            with self.subTest(line=line):
+                self.write("scripts/smoke.py", line + "\n")
+                result = self.run_validator(1, "possible literal credential")
+                self.assertNotIn(dummy, result.stderr + result.stdout)
+        self.write("scripts/smoke.py", "curl -H 'Cookie: csrf=${CSRF}; sid=[REDACTED]'\n")
+        self.run_validator(0)
+
+    def test_literal_credentials_and_reference_exemptions(self):
+        examples = ("PASSWORD={value}", "tool --password {value}", '{{"token": "{value}"}}',
+                    "client_secret: {value}", "jdbc:postgresql://user:{value}@localhost/db",
+                    "Authorization: Bearer {value}")
+        for example in examples:
+            with self.subTest(example=example):
+                self.write("scripts/smoke.py", example.format(value="fake-secret-value") + "\n")
+                output = self.run_validator(1, "possible literal credential")
+                self.assertNotIn("fake-secret-value", output.stderr + output.stdout)
+        self.write("scripts/smoke.py", 'PASSWORD=${DMS_PASSWORD}\n'
+                   'tool --password "$DMS_PASSWORD"\n'
+                   'token: "[REDACTED]"\n'
+                   'password: env:DMS_PASSWORD\n'
+                   'Authorization: Bearer <redacted>\n')
+        self.run_validator(0)
 
     def test_clean_and_read_only(self):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
