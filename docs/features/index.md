@@ -10,5 +10,5 @@
 | [`manage-feature-docs`](manage-feature-docs.md) | 功能档案管理 | 功能技术档案, Feature Docs | active | 以仓库证据创建、查找、核验和维护稳定功能的技术档案。 | 2026&#45;11&#45;30 |
 | [`manage-function-test`](manage-function-test.md) | 功能测试管理 | web&#45;function&#45;test, DMS 功能测试 | active | 管理 DMS Web 与桌面端测试、知识复用与证据归档门禁。 | 2026&#45;11&#45;30 |
 | [`multi-source-rental-research`](multi-source-rental-research.md) | 多源租房研究 | 租房研究, 多源房源调研, rental research | active | 通过城市适配的多源发现、Offer 级证据核验与结构化报告支持租房筛选和尽调。 | 2026&#45;11&#45;13 |
-| [`work-summary-goals`](work-summary-goals.md) | 工作总结与目标 | 季度目标与总结, 季度总结写作 | active | 面向季度目标、季度总结和年度总结的事实约束与风格化写作能力。 | 2026&#45;11&#45;13 |
+| [`work-summary-goals`](work-summary-goals.md) | 工作总结与目标 | 季度目标与总结, 季度总结写作 | active | 面向季度目标、季度总结和年度总结的事实约束与风格化写作能力。 | 2026&#45;12&#45;07 |
 <!-- manage-feature-docs:index:end -->
