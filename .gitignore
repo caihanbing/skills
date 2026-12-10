@@ -6,3 +6,5 @@ __pycache__/
 .coverage
 *.zip
 /.idea/
+/docs/superpowers/
+/tests/
